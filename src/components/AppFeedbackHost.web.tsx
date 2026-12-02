@@ -1,10 +1,11 @@
 // The web-only resolver keeps this import out of native bundles; this project intentionally has no @types/react-dom dependency.
 // @ts-expect-error react-dom is available from the Expo web runtime without a local declaration package.
 import { createPortal } from 'react-dom';
-import { useEffect, useRef, useState, type CSSProperties } from 'react';
+import { useEffect, useRef, useState, type ComponentRef, type CSSProperties } from 'react';
 import { Modal, Pressable, StyleSheet, View } from 'react-native';
 
 import { useTheme } from '@/hooks/use-theme';
+import { useTavernStore } from '@/store/tavern-store';
 import { completeAppFeedback, dismissAppNotice, subscribeAppFeedback, type AppFeedbackSnapshot } from '@/utils/app-alert';
 import { ThemedText } from './themed-text';
 
@@ -22,7 +23,10 @@ const noticePortalStyle: CSSProperties = {
 export function AppFeedbackHost() {
   const theme = useTheme();
   const [state, setState] = useState<AppFeedbackSnapshot>(EMPTY);
-  const dialogRef = useRef<React.ElementRef<typeof View> | null>(null);
+  const persistenceError = useTavernStore((store) => store.novelPersistenceError);
+  const persistencePending = useTavernStore((store) => store.novelPersistencePending);
+  const retryNovelPersistence = useTavernStore((store) => store.retryNovelPersistence);
+  const dialogRef = useRef<ComponentRef<typeof View> | null>(null);
   const focusOriginRef = useRef<HTMLElement | null>(null);
   const activeId = state.active?.id;
 
@@ -71,10 +75,14 @@ export function AppFeedbackHost() {
   }, [state.notices]);
 
   const active = state.active;
-  const noticePortal = state.notices.length > 0 && typeof document !== 'undefined' && document.body
+  const noticePortal = (state.notices.length > 0 || Boolean(persistenceError)) && typeof document !== 'undefined' && document.body
     ? createPortal(
       <div style={noticePortalStyle}>
         <View pointerEvents="none" style={styles.noticeStack}>
+          {persistenceError ? <View pointerEvents="auto" style={[styles.notice, { backgroundColor: theme.surfaceElevated, borderColor: theme.error }]} accessibilityRole="alert">
+            <View style={styles.copy}><ThemedText type="smallBold">小说保存失败</ThemedText><ThemedText type="small" themeColor="textSecondary">{persistenceError}</ThemedText></View>
+            <Pressable disabled={persistencePending > 0} accessibilityRole="button" onPress={() => void retryNovelPersistence().catch(() => undefined)} style={[styles.close, persistencePending > 0 && { opacity: 0.5 }]}><ThemedText type="smallBold" themeColor="primary">{persistencePending > 0 ? '重试中…' : '重试保存'}</ThemedText></Pressable>
+          </View> : null}
           {state.notices.map((notice) => <View key={notice.id} pointerEvents="auto" style={[styles.notice, { backgroundColor: theme.surfaceElevated, borderColor: notice.persistent ? theme.error : theme.outlineVariant }]} accessibilityRole="alert">
             <View style={styles.copy}><ThemedText type="smallBold">{notice.title}</ThemedText><ThemedText type="small" themeColor="textSecondary">{notice.message}</ThemedText></View>
             <Pressable accessibilityRole="button" accessibilityLabel="关闭通知" onPress={() => dismissAppNotice(notice.id)} style={styles.close}><ThemedText type="smallBold" themeColor="primary">关闭</ThemedText></Pressable>

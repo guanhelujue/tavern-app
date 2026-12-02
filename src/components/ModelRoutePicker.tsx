@@ -13,7 +13,7 @@ import type { LlmProvider } from '@/types/tavern';
 import { buildModelRouteCatalog, type ModelBrandGroup, type ModelRouteEntry } from '@/utils/model-route-catalog';
 import { modelDisplayName } from '@/utils/model-display-name';
 
-type Props = {
+export type ModelRoutePickerProps = {
   visible: boolean;
   title: string;
   providers?: Record<string, LlmProvider>;
@@ -24,16 +24,17 @@ type Props = {
   onClose: () => void;
   onSelect: (modelId: string, providerId: string) => void;
   followOption?: { label: string; description: string; selected?: boolean; onPress: () => void };
+  inline?: boolean;
 };
 
-export function ModelRoutePicker({ visible, ...props }: Props) {
+export function ModelRoutePicker({ visible, ...props }: ModelRoutePickerProps) {
   if (!visible) return null;
   return <ModelRoutePickerContent visible={visible} {...props} />;
 }
 
 function ModelRoutePickerContent({
-  visible, title, providers, catalog: providedCatalog, description, selectedModelId, selectedProviderId, onClose, onSelect, followOption,
-}: Props) {
+  visible, title, providers, catalog: providedCatalog, description, selectedModelId, selectedProviderId, onClose, onSelect, followOption, inline,
+}: ModelRoutePickerProps) {
   const theme = useTheme();
   const insets = useSafeAreaInsets();
   const { width, height } = useWindowDimensions();
@@ -74,9 +75,8 @@ function ModelRoutePickerContent({
       : <View style={[styles.rowChevron, { borderColor: theme.textMuted }]} />;
   }
 
-  return <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
-    <View style={[styles.overlay, { backgroundColor: theme.scrim }]}>
-      <Pressable style={StyleSheet.absoluteFill} onPress={onClose} accessible={false} focusable={false} />
+  const content = <View style={[styles.overlay, inline && styles.inlineOverlay, { backgroundColor: theme.scrim }]}>
+    <Pressable style={StyleSheet.absoluteFill} onPress={onClose} accessible={false} focusable={false} />
       <View style={[styles.panel, {
         backgroundColor: theme.surface, borderColor: theme.outlineVariant,
         height: Math.min(height - 40 - insets.top - insets.bottom, 600),
@@ -154,7 +154,7 @@ function ModelRoutePickerContent({
                     {selectionMark(selected)}
                   </Pressable>;
                 })}
-              </> : <View style={styles.empty}><ThemedText style={styles.emptyTitle}>{query ? '没有找到这个模型' : '还没有可选模型'}</ThemedText><ThemedText type="small" themeColor="textSecondary" style={styles.emptyCopy}>{query ? '试试模型名称的一部分，或按厂商品牌搜索。' : '在「系统设置 → 模型连接」中添加厂商并获取模型列表，然后回到这里选择。'}</ThemedText>{query && <Pressable accessibilityRole="button" onPress={() => setQuery('')} style={styles.backRow}><ThemedText type="smallBold" themeColor="primary">查看全部模型</ThemedText></Pressable>}</View>}
+              </> : <View style={styles.empty}><ThemedText style={styles.emptyTitle}>{query ? '没有找到这个模型' : '还没有可选模型'}</ThemedText><ThemedText type="small" themeColor="textSecondary" style={styles.emptyCopy}>{query ? '试试模型名称的一部分，或按厂商品牌搜索。' : '在「设置 → 模型连接」中添加厂商并获取模型列表，然后回到这里选择。'}</ThemedText>{query && <Pressable accessibilityRole="button" onPress={() => setQuery('')} style={styles.backRow}><ThemedText type="smallBold" themeColor="primary">查看全部模型</ThemedText></Pressable>}</View>}
             </ScrollView>
           </View>}
         </View>
@@ -169,12 +169,13 @@ function ModelRoutePickerContent({
           <ThemedText style={styles.selectedLabel} themeColor="primary">{following ? '已启用' : '恢复'}</ThemedText>
         </Pressable> : <View style={[styles.simpleFooter, { borderColor: theme.outlineVariant }]}><ThemedText style={styles.connection} themeColor="textSecondary">选中后立即生效，可随时更换。</ThemedText></View>}
       </View>
-    </View>
-  </Modal>;
+    </View>;
+  return inline ? content : <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>{content}</Modal>;
 }
 
 const styles = StyleSheet.create({
   overlay: { flex: 1, justifyContent: 'center', alignItems: 'center', padding: 16 },
+  inlineOverlay: { position: 'absolute', top: 0, right: 0, bottom: 0, left: 0, zIndex: 1000 },
   panel: { width: '100%', maxWidth: 760, borderWidth: 1, borderRadius: 18, overflow: 'hidden', boxShadow: '0 24px 80px rgba(28,22,18,0.18)' },
   header: { flexDirection: 'row', alignItems: 'flex-start', padding: 28, paddingBottom: 20, gap: 12 },
   compactPadding: { padding: 20, paddingBottom: 16 },

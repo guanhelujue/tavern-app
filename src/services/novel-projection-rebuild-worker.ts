@@ -1,3 +1,5 @@
+import { runNovelRequest } from './novel-coordinator';
+import { runDatabaseWrite } from '@/db/transaction';
 import { getAppDatabase } from '@/db/database';
 import {
   claimAuditJob,
@@ -7,7 +9,7 @@ import {
 } from '@/db/repositories/audit-outbox';
 import { rebuildNovelStoryProjection } from '@/services/novel-story-projection';
 
-/** Process only local projection jobs; network-backed audit jobs use a separate worker. */
+/** Process only local canonical projection rebuild jobs. */
 export async function processProjectionRebuildJobs(limit = 1) {
   const db = await getAppDatabase();
   const now = new Date();
@@ -19,21 +21,23 @@ export async function processProjectionRebuildJobs(limit = 1) {
   );
   let completed = 0;
   for (const job of jobs) {
-    if (!(await claimAuditJob(db, job.id, now.toISOString()))) continue;
+    await runNovelRequest(job.novelId, 'projection-rebuild', async (signal) => {
+    if (!(await runDatabaseWrite(db, (tx) => claimAuditJob(tx, job.id, now.toISOString())))) return;
     try {
-      await rebuildNovelStoryProjection(job.novelId);
-      await completeAuditJob(db, job.id, new Date().toISOString());
+      await rebuildNovelStoryProjection(job.novelId, { signal });
+      await runDatabaseWrite(db, (tx) => completeAuditJob(tx, job.id, new Date().toISOString()));
       completed += 1;
     } catch (error) {
       const failedAt = new Date();
-      await failAuditJob(
-        db,
+      await runDatabaseWrite(db, (tx) => failAuditJob(
+        tx,
         job.id,
         failedAt.toISOString(),
         new Date(failedAt.getTime() + 30_000).toISOString(),
-      );
+      ));
       throw error;
     }
+    });
   }
   return { scanned: jobs.length, completed };
 }

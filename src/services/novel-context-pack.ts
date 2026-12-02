@@ -1,5 +1,6 @@
 import { resolveContextTokenBudget } from '@/services/context-budget';
-import type { ApiSettings, Novel, WorldbookEntry } from '@/types/tavern';
+import { estimateWritingTextTokens, truncateWritingTextToTokens } from '@/services/novel-writing-budget';
+import type { ApiSettings } from '@/types/tavern';
 
 export type ContextPackItem = {
   id: string;
@@ -20,12 +21,11 @@ export type NovelContextPack = {
   relevantRelations: ContextPackItem[];
   unresolvedHooks: ContextPackItem[];
   styleConstraints: ContextPackItem[];
-  worldbookEntries: ContextPackItem[];
   stateVersion: number;
   contextManifest: {
     budgetTokens: number;
     estimatedTokens: number;
-    estimation: 'chars-div-2';
+    estimation: 'writing-cjk-aware';
     selected: string[];
     clipped: string[];
     staleExcluded: string[];
@@ -35,7 +35,6 @@ export type NovelContextPack = {
 };
 
 type PackInput = {
-  novel?: Novel;
   currentChapterGoal?: string;
   currentScene?: string;
   recentMessages?: { id: string; role: string; content: string }[];
@@ -45,7 +44,6 @@ type PackInput = {
   relevantRelations?: { id: string; fromCharacter: string; toCharacter: string; relation: string; description?: string; stateVersion?: number; stale?: boolean; sourceEventIds?: string[] }[];
   unresolvedHooks?: { id: string; keyword: string; description: string; status?: string; stateVersion?: number; stale?: boolean; sourceEventIds?: string[] }[];
   styleConstraints?: string[];
-  worldbookEntries?: WorldbookEntry[];
   /** Goal/user/previous-scene/entity terms used for deterministic local relevance ranking. */
   retrievalQuery?: string;
 };
@@ -56,16 +54,11 @@ const SECTION_WEIGHTS = {
   recentMessages: 0.28,
   recentChapterSummaries: 0.08,
   activeCharacters: 0.1,
-  lockedWorldFacts: 0.12,
+  lockedWorldFacts: 0.14,
   relevantRelations: 0.06,
   unresolvedHooks: 0.06,
   styleConstraints: 0.02,
-  worldbookEntries: 0.02,
 } as const;
-
-function estimate(text: string) {
-  return Math.ceil(text.length / 2);
-}
 
 function searchTerms(value: string) {
   const normalized = value.toLocaleLowerCase().replace(/[^\p{L}\p{N}_-]+/gu, ' ');
@@ -108,13 +101,15 @@ function select(items: ContextPackItem[], budget: number, selected: string[], cl
       clipped.push(item.id);
       continue;
     }
-    const maxChars = remaining * 2;
-    const text = item.text.length > maxChars ? item.text.slice(0, maxChars) : item.text;
+    const text = truncateWritingTextToTokens(item.text, remaining);
+    if (!text) {
+      clipped.push(item.id);
+      continue;
+    }
     if (text.length < item.text.length) clipped.push(item.id);
     result.push({ ...item, text });
     selected.push(item.id);
-    consumed += estimate(text);
-    if (consumed >= budget) break;
+    consumed += estimateWritingTextTokens(text);
   }
   return result;
 }
@@ -131,31 +126,26 @@ export function buildNovelContextPack(apiSettings: Pick<ApiSettings, 'contextWin
     currentScene: input.currentScene ? [makeItem('current-scene', input.currentScene, 100)] : [],
     recentMessages: (input.recentMessages ?? []).map((item, index) => makeItem(`message:${item.id}`, `${item.role}: ${item.content}`, 90 - index)),
     recentChapterSummaries: (input.recentChapterSummaries ?? []).map((item) => makeItem(`summary:${item.id ?? item.chapter}`, `${item.title}: ${item.summary ?? ''}`, 70, { stateVersion: item.stateVersion, stale: item.stale })),
-    activeCharacters: (input.activeCharacters ?? []).map((item) => makeItem(`character:${item.id}`, `${item.name}: ${item.currentState ?? item.profile ?? ''}`, item.locked ? 100 : 70, { stateVersion: item.stateVersion, stale: item.stale, sourceEventIds: item.sourceEventIds })),
+    activeCharacters: (input.activeCharacters ?? []).map((item) => makeItem(`character:${item.id}`, item.currentState?.trim() || `${item.name}: ${item.profile ?? ''}`, item.locked ? 100 : 70, { stateVersion: item.stateVersion, stale: item.stale, sourceEventIds: item.sourceEventIds })),
     lockedWorldFacts: (input.lockedWorldFacts ?? []).map((item) => makeItem(`world:${item.id}`, `${item.subject}: ${item.content}`, item.locked ? 110 : 80, { stateVersion: item.stateVersion, stale: item.stale, sourceEventIds: item.sourceEventIds })),
     relevantRelations: (input.relevantRelations ?? []).map((item) => makeItem(`relation:${item.id}`, `${item.fromCharacter} -> ${item.toCharacter}: ${item.relation}. ${item.description ?? ''}`, 65, { stateVersion: item.stateVersion, stale: item.stale, sourceEventIds: item.sourceEventIds })),
     unresolvedHooks: (input.unresolvedHooks ?? []).filter((item) => item.status !== 'resolved').map((item) => makeItem(`hook:${item.id}`, `${item.keyword}: ${item.description}`, 75, { stateVersion: item.stateVersion, stale: item.stale, sourceEventIds: item.sourceEventIds })),
     styleConstraints: (input.styleConstraints ?? []).map((item, index) => makeItem(`style:${index}`, item, 60)),
-    worldbookEntries: (input.worldbookEntries ?? []).map((item) => makeItem(`worldbook:${item.id}`, item.content, item.priority ?? 40)),
   };
   const pack = {} as NovelContextPack;
   const sectionKeys = Object.keys(SECTION_WEIGHTS) as (keyof typeof SECTION_WEIGHTS)[];
   for (const section of sectionKeys) {
     const weight = SECTION_WEIGHTS[section];
     const ranked = applyRelevance(raw[section], input.retrievalQuery ?? '', selectionReasons);
-    pack[section] = select(ranked, Math.max(64, Math.floor(budgetTokens * weight)), selected, clipped, staleExcluded);
+    pack[section] = select(ranked, Math.floor(budgetTokens * weight), selected, clipped, staleExcluded);
     for (const item of pack[section]) sourceVersions[item.id] = item.stateVersion;
   }
   const estimatedTokens = sectionKeys
     .flatMap((section) => pack[section])
-    .reduce((sum, item) => sum + estimate(item.text), 0);
+    .reduce((sum, item) => sum + estimateWritingTextTokens(item.text), 0);
   return {
     ...pack,
     stateVersion: Math.max(0, ...Object.values(sourceVersions).filter((value): value is number => typeof value === 'number')),
-    contextManifest: { budgetTokens, estimatedTokens, estimation: 'chars-div-2', selected, clipped, staleExcluded, sourceVersions, selectionReasons },
+    contextManifest: { budgetTokens, estimatedTokens, estimation: 'writing-cjk-aware', selected, clipped, staleExcluded, sourceVersions, selectionReasons },
   };
-}
-
-export function buildNovelContextPackFromState(apiSettings: Pick<ApiSettings, 'contextWindowTokens' | 'maxTokens'>, novel: Novel, input: Omit<PackInput, 'novel'> = {}) {
-  return buildNovelContextPack(apiSettings, { ...input, novel });
 }

@@ -6,8 +6,11 @@ import {
   writeAsStringAsync,
 } from 'expo-file-system/legacy';
 import { Asset, requestPermissionsAsync } from 'expo-media-library';
+import * as Sharing from 'expo-sharing';
+import { isSvgMapUri } from './novel-maps';
 
 function imageExtension(uri: string, mimeType?: string) {
+  if (mimeType?.includes('svg')) return 'svg';
   if (mimeType?.includes('png')) return 'png';
   if (mimeType?.includes('webp')) return 'webp';
   if (mimeType?.includes('gif')) return 'gif';
@@ -44,6 +47,24 @@ async function materializeImage(uri: string) {
 }
 
 export async function saveImageToDevice(uri: string) {
+  if (isSvgMapUri(uri) || /\.svg(?:[?#]|$)/i.test(uri.trim())) {
+    const local = await materializeImage(uri);
+    try {
+      if (!await Sharing.isAvailableAsync()) {
+        throw new Error('当前设备不支持系统分享，无法导出 SVG 地图。');
+      }
+      await Sharing.shareAsync(local.uri, {
+        mimeType: 'image/svg+xml',
+        dialogTitle: '导出 SVG 地图',
+        UTI: 'public.svg-image',
+      });
+    } finally {
+      if (local.temporary) {
+        await deleteAsync(local.uri, { idempotent: true }).catch(() => undefined);
+      }
+    }
+    return;
+  }
   const permission = await requestPermissionsAsync(true, ['photo']);
   if (permission.status !== 'granted') {
     throw new Error('未获得相册保存权限。');

@@ -13,6 +13,13 @@ const promptDefaults = {
 };
 
 describe('legacy novel blueprint adapter', () => {
+  it('preserves an intentionally cleared world when unrelated settings are saved', () => {
+    const book = { id: 'book', worldEra: '', creationBlueprint: { storyCore: { worldEra: '旧纪元' } } } as Novel;
+    const blueprint = readNovelBlueprint(book);
+    expect(buildNovelBlueprintUpdate(book, { ...blueprint, tone: '明快' }).worldEra).toBe('');
+    expect(readNovelBlueprint({ ...book, worldEra: undefined } as unknown as Novel).setting).toBe('旧纪元');
+  });
+
   it('creates a novel from only title and world setting without placeholder prompt sections', () => {
     const input = buildLegacyNovelInput({
       blueprint: {
@@ -25,13 +32,29 @@ describe('legacy novel blueprint adapter', () => {
     });
 
     expect(input.name).toBe('雾港');
-    expect(input.creationMode).toBe('workbench');
     expect(input.worldName).toBe('雾港');
     expect(input.worldEra).toBe('潮汐会带走人的记忆。');
     expect(input.detailedIntro).toBe('潮汐会带走人的记忆。');
     expect(input.foundationPrompt).not.toContain('待定');
     expect(input.foundationPrompt).not.toContain('【开篇状态】');
     expect(input.creationBlueprint?.planning).toEqual({ obstacle: '', stakes: '', engine: '', arcs: [], openThreads: [] });
+    expect(input.outline).toBeUndefined();
+  });
+
+  it('seeds a mainline-only outline for a new novel without creating volumes or chapters', () => {
+    const input = buildLegacyNovelInput({
+      blueprint: {
+        id: 'mainline', title: '雾港', premise: '每次退潮，全城都会忘记一个人。',
+        protagonist: { identity: '', desire: '', obstacle: '' },
+        setting: '潮汐会带走人的记忆。', stakes: '', opening: '', direction: '', tone: '', constraints: [],
+        longForm: { engine: '', arcs: [], openThreads: [] },
+      },
+      promptDefaults,
+    });
+
+    expect(input.outline).toMatchObject({ summary: '每次退潮，全城都会忘记一个人。', volumes: [] });
+    expect(input.foundationPrompt).toContain('【故事主线】');
+    expect(input.foundationPrompt).not.toContain('【作品定位】');
   });
 
   it('reads old foundation sections and preserves untouched novel fields on update', () => {
@@ -74,6 +97,18 @@ describe('legacy novel blueprint adapter', () => {
     expect(buildNovelBlueprintUpdate(pastedNovel, pasted).foundationPrompt).toContain('铜钥匙不能复制');
   });
 
+  it('reads the new story-mainline heading and remains compatible with the old heading', () => {
+    const base = {
+      id: 'mainline-read', name: '作品名', worldName: '世界', worldEra: '设定',
+      shortIntro: '', detailedIntro: '', systemPrompt: '', writingStyle: '', shortTermMemoryPrompt: '', midTermMemoryPrompt: '', longTermMemoryPrompt: '', playerName: '', playerPersona: '', playerMotive: '',
+      playerGender: '', playerAge: '', playerHeight: '', playerWeight: '', playerAppearance: '', playerPersonality: '', playerSpeechStyle: '', playerBackground: '', playerHabits: '', playerStrengths: '', playerWeaknesses: '', playerSecrets: '',
+      worldConflict: '', worldTone: '', mainPlot: '', initialStoryState: '', gameRules: '', statusBar: '', autoSuggestRoutes: false, relationGraphEnabled: false, characterCardAppearanceId: 'default', cast: [], characterDossiers: [], loreEntries: [], relationGraphs: [], openingMessage: '', defaultModelId: '', chatBackgroundOpacity: 0.35, isDraft: false, createStep: 3,
+      foundationPrompt: '【故事主线】\n新主线',
+    } as unknown as Novel;
+    expect(readNovelBlueprint(base).premise).toBe('新主线');
+    expect(readNovelBlueprint({ ...base, foundationPrompt: '【作品定位】\n旧主线' }).premise).toBe('旧主线');
+  });
+
   it('keeps world-only creation context available to chapter writing after blueprint edits', () => {
     const input = buildLegacyNovelInput({
       blueprint: {
@@ -107,7 +142,9 @@ describe('legacy novel blueprint adapter', () => {
     const updated = { ...novel, ...buildNovelBlueprintUpdate(novel, edited) } as Novel;
     const second = buildRewriteContext(contextInput(updated));
     expect(second.systemPrompt).toContain('新世界规则：城市由会呼吸的档案构成。');
-    expect(second.systemPrompt).toContain('档案每夜重写一段历史，保存真相会改变现实。');
+    expect(second.systemPrompt).not.toContain('旧世界规则：潮汐会带走人的记忆。');
+    expect(readNovelBlueprint(updated).longForm.engine).toBe(edited.longForm.engine);
+    expect(second.systemPrompt).not.toContain(edited.longForm.engine);
   });
 
   it('carries current outline volume and chapter constraints into the normal rewrite prompt', () => {

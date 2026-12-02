@@ -1,3 +1,4 @@
+import { throwIfAborted } from '@/services/llm/retry';
 import { getAppDatabase } from '@/db/database';
 import { listStoryEvents } from '@/db/repositories/story-events';
 import {
@@ -5,8 +6,8 @@ import {
   upsertStoryFact,
 } from '@/db/repositories/story-facts';
 import type { SQLiteDatabase } from 'expo-sqlite';
+import { runDatabaseWrite } from '@/db/transaction';
 import type { StoryEventRow, StoryFactRow } from '@/db/types';
-import { projectConsistencyEventInTransaction } from '@/services/novel-consistency-projection';
 
 type ProjectionFactInput = {
   id?: string;
@@ -72,26 +73,7 @@ async function inTransaction<T>(
   db: SQLiteDatabase,
   task: (transaction: SQLiteDatabase) => Promise<T>,
 ) {
-  const exclusive = db as SQLiteDatabase & {
-    withExclusiveTransactionAsync?: (
-      callback: (transaction: SQLiteDatabase) => Promise<void>,
-    ) => Promise<void>;
-  };
-  if (typeof exclusive.withExclusiveTransactionAsync === 'function') {
-    let result!: T;
-    await exclusive.withExclusiveTransactionAsync(async (transaction) => {
-      result = await task(transaction);
-    });
-    return result;
-  }
-  if (typeof db.withTransactionAsync === 'function') {
-    let result!: T;
-    await db.withTransactionAsync(async () => {
-      result = await task(db);
-    });
-    return result;
-  }
-  return task(db);
+  return runDatabaseWrite(db, task);
 }
 
 /** Project using an already-owned transaction. */
@@ -112,7 +94,6 @@ export async function projectStoryEventInTransaction(
         await upsertStoryFact(transaction, fact);
       }
     }
-    await projectConsistencyEventInTransaction(transaction, event, generation);
     return facts.length;
 }
 
@@ -126,7 +107,7 @@ export async function projectStoryEvent(
     projectStoryEventInTransaction(transaction, event, options));
 }
 
-export async function rebuildNovelStoryProjection(novelId: string, options?: { throughSequence?: number }) {
+export async function rebuildNovelStoryProjection(novelId: string, options?: { throughSequence?: number; signal?: AbortSignal }) {
   const db = await getAppDatabase();
   const now = new Date().toISOString();
   const build = await inTransaction(db, async (transaction) => {
@@ -162,9 +143,11 @@ export async function rebuildNovelStoryProjection(novelId: string, options?: { t
   let latestStateVersion = 0;
   try {
     outer: for (;;) {
+      throwIfAborted(options?.signal);
       const page = await listStoryEvents(db, novelId, { limit: 200, afterSequence });
       if (!page.length) break;
       for (const event of page) {
+        throwIfAborted(options?.signal);
         if (options?.throughSequence !== undefined && event.sequence > options.throughSequence) {
           break outer;
         }
@@ -184,6 +167,7 @@ export async function rebuildNovelStoryProjection(novelId: string, options?: { t
       if (page.length < 200) break;
     }
     await inTransaction(db, async (transaction) => {
+      throwIfAborted(options?.signal);
       const current = await transaction.getFirstAsync<{ canonRevision: number }>(
         'SELECT canon_revision AS canonRevision FROM novels WHERE id = ?',
         novelId,
@@ -211,13 +195,13 @@ export async function rebuildNovelStoryProjection(novelId: string, options?: { t
       );
     });
   } catch (error) {
-    await db.runAsync(
+    await inTransaction(db, (tx) => tx.runAsync(
       "UPDATE projection_generations SET status = 'failed', updated_at = ? " +
         "WHERE novel_id = ? AND generation = ? AND status = 'building'",
       new Date().toISOString(),
       novelId,
       build.generation,
-    );
+    ));
     throw error;
   }
   return {

@@ -87,27 +87,14 @@ export function CharacterBiographyPage({
     }
   }
 
-  const count = String(entries.length).padStart(2, '0');
   const visibleEntries = entries.slice(0, visibleCount);
   const hiddenCount = Math.max(0, entries.length - visibleEntries.length);
 
   return (
     <View style={styles.page}>
-      <View pointerEvents="none" style={styles.countWatermark}>
-        <Text style={[styles.countWatermarkText, { color: palette.rule }]}>{count}</Text>
-      </View>
-
-      <View style={[
-        styles.lead,
-        compact && styles.leadCompact,
-        { borderColor: palette.rule },
-      ]}>
-        <View style={styles.leadCopy}>
-          <Text style={[styles.kicker, { color: palette.accent }]}>BIOGRAPHICAL LEAF · PRIVATE READING</Text>
-          <Text style={[styles.title, { color: palette.ink }]}>人物小传</Text>
-          <Text style={[styles.description, { color: palette.muted }]}>只供阅读，不进入正文、角色摘要或世界事实。你给出想看的内容，AI 只为这一次落笔。</Text>
-        </View>
-        {entries.length ? (
+      {entries.length ? (
+        <View style={styles.lead}>
+          <Text style={[styles.entryCount, { color: palette.muted }]}>{entries.length} 篇</Text>
           <Pressable
             onPress={() => {
               setComposerOpen(true);
@@ -115,15 +102,14 @@ export function CharacterBiographyPage({
             }}
             style={({ pressed }) => [
               styles.addCompact,
-              compact && styles.addCompactCompact,
               { borderColor: palette.accent, backgroundColor: palette.fieldFill },
               pressed && styles.pressed,
             ]}>
             <Text style={[styles.addCompactMark, { color: palette.accent }]}>＋</Text>
             <Text style={[styles.addCompactText, { color: palette.ink }]}>追加一篇</Text>
           </Pressable>
-        ) : null}
-      </View>
+        </View>
+      ) : null}
 
       {!entries.length && !composerOpen ? (
         <Pressable
@@ -150,7 +136,6 @@ export function CharacterBiographyPage({
             <Text style={[styles.sealPlus, { color: palette.accent }]}>＋</Text>
           </View>
           <Text style={[styles.emptyTitle, { color: palette.ink }]}>添加第一篇小传</Text>
-          <Text style={[styles.emptyCopy, { color: palette.muted }]}>这里不会出现尚未创作的占位卡。写下一个你想看的瞬间，生成后它才会进入档案。</Text>
           <View style={[styles.emptyRule, { backgroundColor: palette.accent }]} />
         </Pressable>
       ) : null}
@@ -172,12 +157,13 @@ export function CharacterBiographyPage({
             </Pressable>
           </View>
           <TextInput
+            accessibilityLabel="小传创作要求"
             value={request}
             onChangeText={setRequest}
             multiline
             autoFocus
             textAlignVertical="top"
-            placeholder="写下你想看的内容。可以是一段过去、某个私人时刻、一场正文不会展开的相遇，或任何独立情境……"
+            placeholder="想写的经历、场景或人物片段"
             placeholderTextColor={palette.muted}
             style={[
               styles.requestInput,
@@ -185,7 +171,6 @@ export function CharacterBiographyPage({
             ]}
           />
           <View style={[styles.composerFooter, compact && styles.composerFooterCompact]}>
-            <Text style={[styles.composerNote, { color: palette.muted }]}>生成结果只保存在人物小传中，不反向修改人设。</Text>
             <Pressable
               disabled={!request.trim() || Boolean(generatingId)}
               onPress={() => void submitNewBiography()}
@@ -284,7 +269,6 @@ export function CharacterBiographyPage({
                 { borderColor: palette.rule, backgroundColor: palette.fieldFill },
                 pressed && styles.pressed,
               ]}>
-              <Text style={[styles.loadMoreEyebrow, { color: palette.accent }]}>ARCHIVE CONTINUES</Text>
               <Text style={[styles.loadMoreText, { color: palette.ink }]}>继续展开 {Math.min(BIOGRAPHY_PAGE_SIZE, hiddenCount)} 篇</Text>
               <Text style={[styles.loadMoreCount, { color: palette.muted }]}>尚有 {hiddenCount} 篇未展开</Text>
             </Pressable>
@@ -297,16 +281,9 @@ export function CharacterBiographyPage({
 
 const styles = StyleSheet.create({
   page: { position: 'relative', gap: Spacing.three, overflow: 'hidden' },
-  countWatermark: { position: 'absolute', top: -26, right: -8, opacity: 0.38 },
-  countWatermarkText: { fontFamily: 'serif', fontSize: 118, lineHeight: 122, fontWeight: '300' },
-  lead: { minHeight: 126, paddingVertical: Spacing.two, paddingRight: 118, borderTopWidth: 1, borderBottomWidth: 1, flexDirection: 'row', alignItems: 'flex-end', justifyContent: 'space-between', gap: Spacing.three },
-  leadCompact: { paddingRight: 0, paddingBottom: 62 },
-  leadCopy: { flex: 1, gap: 5 },
-  kicker: { fontSize: 8, lineHeight: 12, fontWeight: '900', letterSpacing: 1.5 },
-  title: { fontFamily: 'serif', fontSize: 31, lineHeight: 37, fontWeight: '600', letterSpacing: -0.6 },
-  description: { maxWidth: 610, fontSize: 12, lineHeight: 19 },
-  addCompact: { position: 'absolute', right: 0, bottom: 12, minHeight: 38, flexDirection: 'row', alignItems: 'center', gap: 7, borderWidth: 1, paddingHorizontal: 12 },
-  addCompactCompact: { left: 0, right: undefined, bottom: 12, alignSelf: 'flex-start' },
+  lead: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: Spacing.three },
+  entryCount: { fontSize: 13 },
+  addCompact: { minHeight: 44, flexDirection: 'row', alignItems: 'center', gap: 7, borderWidth: 1, paddingHorizontal: 12 },
   addCompactMark: { fontSize: 17, lineHeight: 20, fontWeight: '400' },
   addCompactText: { fontSize: 11, fontWeight: '800', letterSpacing: 0.4 },
   emptyStage: { minHeight: 320, borderWidth: 1, borderStyle: 'dashed', alignItems: 'center', justifyContent: 'center', paddingHorizontal: Spacing.four, paddingVertical: 54, gap: Spacing.two },
@@ -314,7 +291,6 @@ const styles = StyleSheet.create({
   sealCore: { width: 76, height: 76, borderRadius: 38, borderWidth: 1, alignItems: 'center', justifyContent: 'center', marginBottom: Spacing.two },
   sealPlus: { fontFamily: 'serif', fontSize: 34, lineHeight: 38, fontWeight: '300' },
   emptyTitle: { fontFamily: 'serif', fontSize: 22, lineHeight: 28, fontWeight: '600' },
-  emptyCopy: { maxWidth: 430, textAlign: 'center', fontSize: 12, lineHeight: 19 },
   emptyRule: { width: 42, height: 2, marginTop: 4 },
   composer: { borderWidth: 1, padding: Spacing.three, gap: Spacing.three },
   composerHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start', gap: Spacing.two },
@@ -322,9 +298,8 @@ const styles = StyleSheet.create({
   composerTitle: { marginTop: 3, fontFamily: 'serif', fontSize: 20, lineHeight: 26, fontWeight: '600' },
   textAction: { fontSize: 12, fontWeight: '700' },
   requestInput: { minHeight: 148, borderTopWidth: 1, borderBottomWidth: 1, paddingHorizontal: Spacing.two, paddingVertical: Spacing.three, fontFamily: 'serif', fontSize: 15, lineHeight: 25 },
-  composerFooter: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: Spacing.three },
+  composerFooter: { flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: Spacing.three },
   composerFooterCompact: { flexDirection: 'column', alignItems: 'stretch' },
-  composerNote: { flex: 1, fontSize: 10, lineHeight: 15 },
   generateButton: { minWidth: 154, minHeight: 52, paddingHorizontal: Spacing.three, justifyContent: 'center', alignItems: 'flex-start' },
   generateButtonCompact: { width: '100%', alignItems: 'center' },
   generateButtonEyebrow: { fontSize: 7, lineHeight: 10, fontWeight: '900', letterSpacing: 1.2 },
@@ -349,7 +324,6 @@ const styles = StyleSheet.create({
   rewriteText: { fontSize: 11, fontWeight: '800' },
   deleteText: { fontSize: 11, fontWeight: '700', textDecorationLine: 'underline' },
   loadMore: { minHeight: 76, borderWidth: 1, borderStyle: 'dashed', alignItems: 'center', justifyContent: 'center', gap: 3, padding: Spacing.two },
-  loadMoreEyebrow: { fontSize: 7, lineHeight: 10, fontWeight: '900', letterSpacing: 1.2 },
   loadMoreText: { fontFamily: 'serif', fontSize: 15, lineHeight: 20, fontWeight: '600' },
   loadMoreCount: { fontSize: 9, lineHeight: 13 },
   pressed: { opacity: 0.72, transform: [{ scale: 0.985 }] },

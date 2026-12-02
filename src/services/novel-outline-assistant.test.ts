@@ -44,6 +44,7 @@ describe('requestOutlineTextRevision', () => {
         expect(messages[0].content).toContain('只修改当前卷');
         expect(messages[0].content).toContain('原来的全书主线');
         expect(messages[0].content).toContain('当前创作设定');
+        expect(messages[1].content).toContain('当前卷梗概与约束');
         return { content: JSON.stringify({ volume: {
           title: '高中日常', summary: '陆昭带着好奇心重返校园，笑料中埋下异常。', tone: '轻松搞笑',
           foreshadowing: '只呈现零星异常', outgoing: '两人开始追查异常',
@@ -55,32 +56,33 @@ describe('requestOutlineTextRevision', () => {
     expect(JSON.stringify(outline)).toBe(before);
     expect(result.outline.summary).toBe('原来的全书主线');
     expect(result.outline.volumes[0].chapters).toEqual(outline.volumes[0].chapters);
-    expect(result.outline.volumes[0].plannedChapterCount).toBe(15);
-    expect(result.outline.volumes[0].handoff?.incoming).toBe('开篇');
+    expect(result.outline.volumes[0].plannedChapterCount).toBeUndefined();
+    expect(result.outline.volumes[0].handoff).toBeUndefined();
+    expect(result.outline.volumes[0].tone).toBeUndefined();
+    expect(result.outline.volumes[0].foreshadowing).toBeUndefined();
+    expect(result.outline.volumes[0].handoff?.outgoing).toBeUndefined();
     expect(result.outline.volumes[0].summary).toContain('陆昭');
     expect(result.tokens).toBe(140);
   });
 
-  it('revises only whole-book summary and rejects an empty response', async () => {
+  it('rejects empty, invalid, or incomplete volume responses', async () => {
     const source = novel();
     const outline: NovelOutline = source.outline!;
-    const result = await requestOutlineTextRevision({
-      novel: source, outline, apiSettings: apiSettings(), instruction: '让双世界线的宿命感更清楚。',
-      requestCompletion: async () => ({ content: '{"summary":"新的双世界线主线"}' }),
-    });
-    expect(result.outline.summary).toBe('新的双世界线主线');
-    expect(result.outline.volumes).toEqual(outline.volumes);
     await expect(requestOutlineTextRevision({
-      novel: source, outline, apiSettings: apiSettings(), instruction: '请修改',
+      novel: source, outline, volume: outline.volumes[0], apiSettings: apiSettings(), instruction: '请修改',
       requestCompletion: async () => ({ content: '' }),
     })).rejects.toThrow('没有返回');
     await expect(requestOutlineTextRevision({
-      novel: source, outline, apiSettings: apiSettings(), instruction: '请修改',
+      novel: source, outline, volume: outline.volumes[0], apiSettings: apiSettings(), instruction: '请修改',
       requestCompletion: async () => ({ content: '这不是 JSON' }),
     })).rejects.toThrow('有效 JSON');
     await expect(requestOutlineTextRevision({
-      novel: source, outline, apiSettings: apiSettings(), instruction: '请修改',
-      requestCompletion: async () => ({ content: '{"summary":""}' }),
-    })).rejects.toThrow('主线为空');
+      novel: source, outline, volume: outline.volumes[0], apiSettings: apiSettings(), instruction: '请修改',
+      requestCompletion: async () => ({ content: '{"volume":{"title":"","summary":""}}' }),
+    })).rejects.toThrow('卷名或卷纲为空');
+    await expect(requestOutlineTextRevision({
+      novel: source, outline, volume: { ...outline.volumes[0], id: 'missing' }, apiSettings: apiSettings(), instruction: '请修改',
+      requestCompletion: async () => ({ content: '{"volume":{"title":"卷","summary":"梗概"}}' }),
+    })).rejects.toThrow('当前卷已不在');
   });
 });

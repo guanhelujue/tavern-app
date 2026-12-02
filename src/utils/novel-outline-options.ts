@@ -88,7 +88,7 @@ export function resolveNovelOutlineOptions(
     : clampNovelOutlineChapterCount(requestedCount);
   const inheritedWords = targetChapterCount === undefined
     ? undefined
-    : targetChapterCount * (novel.continuationSettings?.targetWords ?? 1_800);
+    : targetChapterCount * (novel.continuationSettings?.outlineWordsPerChapter ?? novel.continuationSettings?.targetWords ?? 1_800);
   const targetWords = clampOutlineWords(overrides.targetWords ?? inheritedWords);
   const startChapterIndex = normalizeStartChapterIndex(overrides.startChapterIndex);
   const userBrief = overrides.userBrief !== undefined

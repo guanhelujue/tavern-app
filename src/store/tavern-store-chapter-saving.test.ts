@@ -1,10 +1,13 @@
+import 'fake-indexeddb/auto';
+import { waitForNovelCommands } from '@/application/novel-command';
+import { runDatabaseWrite, waitForDatabaseWrites } from '@/db/transaction';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { migrateDatabase } from '@/db/migrations';
 import type { NovelChapter } from '@/types/tavern';
 
 (globalThis as typeof globalThis & { __DEV__?: boolean }).__DEV__ = false;
-const dbRef = vi.hoisted(() => ({ current: null as any, failContent: '' }));
+const dbRef = vi.hoisted(() => ({ current: null as any, failContent: '', failBranchWrite: false }));
 
 // Keep this integration seam real: only the persistence boundary is replaced so the
 // store actions and their DB/session repositories execute normally.
@@ -60,6 +63,7 @@ beforeAll(async () => {
     getAllAsync: async (sql: string, ...params: SQLInputValue[]) => raw.prepare(sql).all(...params),
     runAsync: async (sql: string, ...params: SQLInputValue[]) => {
       if (dbRef.failContent && sql.startsWith('INSERT INTO chapters') && params.includes(dbRef.failContent)) throw new Error('disk full');
+      if (dbRef.failBranchWrite && sql.startsWith('INSERT INTO novel_branches')) throw new Error('disk full');
       return raw.prepare(sql).run(...params);
     },
     withTransactionAsync: async (task: () => Promise<void>) => {
@@ -71,6 +75,7 @@ beforeAll(async () => {
 });
 async function fixture() {
   const { useTavernStore: store } = await import('./tavern-store');
+  await vi.waitFor(() => expect(['pending', 'migrating']).not.toContain(store.getState().databaseMode));
   store.setState({ databaseMode: 'sqlite' });
   const id = store.getState().createNovel({
     name: '保存测试', shortIntro: '', detailedIntro: '', systemPrompt: '', writingStyle: '',
@@ -80,9 +85,8 @@ async function fixture() {
     chapters: [], foreshadowings: [], audits: [], outlineVersions: [], outlineProposals: [],
     dialogueSamples: [], styleFeatures: [], chapterBackups: [], defaultModelId: '', autoSuggestRoutes: false,
   } as any);
-  const { enqueueNovelWrite } = await import('@/db/novel-write-repository');
-  await enqueueNovelWrite(id, async () => undefined);
-  return { store, id, drain: () => enqueueNovelWrite(id, async () => undefined) };
+  await waitForNovelCommands(id); await waitForDatabaseWrites();
+  return { store, id, drain: async () => { await waitForNovelCommands(id); await waitForDatabaseWrites(); } };
 }
 function chapter(id: string, content = '原正文'): NovelChapter {
   return { id: `${id}-chapter`, index: 1, title: '一', summary: '', goal: '', content,
@@ -131,10 +135,9 @@ describe('durable chapter saves', () => {
 
   it('preserves metadata changed while a chapter save is waiting for storage', async () => {
     const { store, id, drain } = await fixture();
-    const { enqueueNovelWrite } = await import('@/db/novel-write-repository');
     let release!: () => void;
     const hold = new Promise<void>(resolve => { release = resolve; });
-    const blocker = enqueueNovelWrite(id, () => hold);
+    const blocker = runDatabaseWrite(dbRef.current, () => hold);
     const save = store.getState().saveNovelChapter(id, chapter(id));
     store.getState().updateNovel(id, { name: '保存期间改名' });
     release();
@@ -143,6 +146,88 @@ describe('durable chapter saves', () => {
     await drain();
     expect(store.getState().novels.find(n => n.id === id)!.name).toBe('保存期间改名');
     expect(raw.prepare('SELECT name FROM novels WHERE id = ?').get(id)?.name).toBe('保存期间改名');
+  });
+
+  it('archives a branch draft and removes its native draft row atomically', async () => {
+    const { store, id, drain } = await fixture();
+    const draft = chapter(id, '分支草稿');
+    await store.getState().saveNovelChapter(id, draft);
+    const branch = {
+      branchId: 'branch-1', kind: 'alternate' as const, divergenceChapter: 1,
+      stateVersion: 0, status: 'active' as const, title: '分支', summary: '',
+      chapters: [], createdAt: draft.createdAt, updatedAt: draft.updatedAt,
+    };
+    store.setState({ novels: store.getState().novels.map(n => n.id === id ? { ...n, novelBranches: [branch] } : n) });
+    await store.getState().confirmBranchChapter(id, branch.branchId, draft.id);
+    const current = store.getState().novels.find(n => n.id === id)!;
+    expect(current.chapters).toEqual([]);
+    expect(current.novelBranches?.[0].chapters[0].status).toBe('final');
+    expect(raw.prepare('SELECT id FROM chapters WHERE id = ?').get(draft.id)).toBeUndefined();
+    const archived = raw.prepare('SELECT content_json FROM novel_branches WHERE novel_id = ?').get(id);
+    expect(JSON.parse(String(archived?.content_json)).chapters).toEqual([
+      expect.objectContaining({ id: draft.id, content: draft.content, status: 'final' }),
+    ]);
+    await drain();
+  });
+
+  it('restores the deleted draft when writing the branch fails and allows retry', async () => {
+    const { store, id, drain } = await fixture();
+    const draft = chapter(id, '不可删除的草稿');
+    await store.getState().saveNovelChapter(id, draft);
+    const branch = {
+      branchId: 'branch-fail', kind: 'alternate' as const, divergenceChapter: 1,
+      stateVersion: 0, status: 'active' as const, title: '失败分支', summary: '',
+      chapters: [], createdAt: draft.createdAt, updatedAt: draft.updatedAt,
+    };
+    store.setState({ novels: store.getState().novels.map(n => n.id === id ? { ...n, novelBranches: [branch] } : n) });
+    await (await import('@/db/novel-write-repository')).persistNovelMetadata(store.getState().novels.find(n => n.id === id)!);
+    await drain();
+    dbRef.failBranchWrite = true;
+    try {
+      await expect(store.getState().confirmBranchChapter(id, branch.branchId, draft.id)).rejects.toThrow('disk full');
+    } finally {
+      dbRef.failBranchWrite = false;
+    }
+    const current = store.getState().novels.find(n => n.id === id)!;
+    expect(current.chapters?.[0].status).toBe('draft');
+    expect(current.novelBranches?.[0].chapters).toHaveLength(0);
+    expect(raw.prepare('SELECT id FROM chapters WHERE id = ?').get(draft.id)).toBeTruthy();
+    const archived = raw.prepare('SELECT content_json FROM novel_branches WHERE novel_id = ?').get(id);
+    expect(JSON.parse(String(archived?.content_json)).chapters).toHaveLength(0);
+    await store.getState().confirmBranchChapter(id, branch.branchId, draft.id);
+    expect(raw.prepare('SELECT id FROM chapters WHERE id = ?').get(draft.id)).toBeUndefined();
+    await drain();
+  });
+
+  it('preserves a rename made while branch confirmation waits for the database queue', async () => {
+    const { store, id, drain } = await fixture();
+    const draft = chapter(id, '等待中的分支草稿');
+    await store.getState().saveNovelChapter(id, draft);
+    const branch = {
+      branchId: 'branch-wait', kind: 'alternate' as const, divergenceChapter: 1,
+      stateVersion: 0, status: 'active' as const, title: '等待分支', summary: '',
+      chapters: [], createdAt: draft.createdAt, updatedAt: draft.updatedAt,
+    };
+    store.setState({ novels: store.getState().novels.map(n => n.id === id ? { ...n, novelBranches: [branch] } : n) });
+    await drain();
+    const repository = await import('@/db/novel-write-repository');
+    const save = vi.spyOn(repository, 'persistNovelChapterChanges');
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    const blocker = runDatabaseWrite(dbRef.current, () => hold);
+    const confirmation = store.getState().confirmBranchChapter(id, branch.branchId, draft.id);
+    try {
+      await vi.waitFor(() => expect(save).toHaveBeenCalled());
+      store.getState().updateNovel(id, { name: '等待期间改名' });
+    } finally {
+      release();
+      await blocker;
+      await confirmation;
+      await drain();
+      save.mockRestore();
+    }
+    expect(store.getState().novels.find(n => n.id === id)?.name).toBe('等待期间改名');
+    expect(raw.prepare('SELECT name FROM novels WHERE id = ?').get(id)?.name).toBe('等待期间改名');
   });
 
   it('normalizes an explicitly final save back to draft', async () => {

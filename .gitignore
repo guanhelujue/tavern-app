@@ -66,3 +66,12 @@ example
 # generated native folders
 /ios
 /android
+
+# Generated previews and verification artifacts
+/output/
+/.codex-recovery/
+/.qa-edge/
+/.android/
+/.android-codex/
+/.android-user/
+/TEMP/

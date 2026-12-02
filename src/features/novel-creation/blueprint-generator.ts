@@ -1,142 +1,77 @@
-import { parseAiJson } from '@/utils/ai-json';
 import { requestCompletionWithUsage } from '../../services/llm';
+import type { ContentBanFlags } from '@/constants/content-bans';
+import { buildContentBanPrompt } from '@/utils/writing-prompt-extensions';
 import type { ApiSettings } from '../../types/tavern';
-import { asRecord, asString } from '../../utils/helpers';
-
-import type { StoryBlueprint } from './domain';
-
-function uniqueNonEmpty(values: string[]) {
-  return new Set(values.map((item) => item.trim().toLocaleLowerCase()).filter(Boolean));
-}
-
-function hasNovelScaleCapacity(blueprint: StoryBlueprint) {
-  const engine = blueprint.longForm.engine.replace(/\s+/g, '');
-  const arcs = blueprint.longForm.arcs.map((item) => item.replace(/\s+/g, '')).filter(Boolean);
-  const threads = blueprint.longForm.openThreads.map((item) => item.replace(/\s+/g, '')).filter(Boolean);
-  return engine.length >= 24
-    && arcs.length >= 3
-    && uniqueNonEmpty(arcs).size >= 3
-    && arcs.join('').length >= 30
-    && threads.length >= 3
-    && uniqueNonEmpty(threads).size >= 3
-    && threads.join('').length >= 18;
-}
-
-function parseJson(content: string): unknown {
-  return parseAiJson(content);
-}
+import { asRecord } from '../../utils/helpers';
+import { createEmptyBlueprint, type StoryBlueprint } from './domain';
 
 export function normalizeBlueprintProposals(value: unknown): StoryBlueprint[] {
-  const root = asRecord(value);
-  const rows = Array.isArray(root.blueprints) ? root.blueprints : [];
-  return rows.map((item, index) => {
-    const raw = asRecord(item);
-    const protagonist = asRecord(raw.protagonist);
-    const longForm = asRecord(raw.longForm);
-    const constraints = Array.isArray(raw.constraints)
-      ? raw.constraints.map(asString).map((text) => text.trim()).filter(Boolean)
-      : [];
-    const arcs = Array.isArray(longForm.arcs)
-      ? longForm.arcs.map(asString).map((text) => text.trim()).filter(Boolean)
-      : [];
-    const openThreads = Array.isArray(longForm.openThreads)
-      ? longForm.openThreads.map(asString).map((text) => text.trim()).filter(Boolean)
-      : [];
-    return {
-      id: `blueprint-${Date.now()}-${index}`,
-      title: asString(raw.title).trim(),
-      premise: asString(raw.premise).trim(),
-      protagonist: {
-        identity: asString(protagonist.identity).trim(),
-        desire: asString(protagonist.desire).trim(),
-        obstacle: asString(protagonist.obstacle).trim(),
-      },
-      setting: asString(raw.setting).trim(),
-      stakes: asString(raw.stakes).trim(),
-      opening: asString(raw.opening).trim(),
-      direction: asString(raw.direction).trim(),
-      tone: asString(raw.tone).trim(),
-      constraints,
-      longForm: {
-        engine: asString(longForm.engine).trim(),
-        arcs,
-        openThreads,
-      },
-    };
-  }).filter((blueprint) => (
-    blueprint.title
-    && blueprint.premise
-    && blueprint.protagonist.desire
-    && blueprint.protagonist.obstacle
-    && blueprint.opening
-    && hasNovelScaleCapacity(blueprint)
-  )).slice(0, 3);
+  const rows = asRecord(value).mainlines;
+  if (!Array.isArray(rows) || rows.length < 1 || rows.length > 3
+    || rows.some((item) => typeof item !== 'string' || !item.trim())) return [];
+  return rows.map((premise) => ({ ...createEmptyBlueprint(), premise: premise.trim() }));
+}
+
+/** Keep every part of an unparsed reply, preferring visible option boundaries. */
+export function splitRawMainlines(content: string): string[] {
+  const text = content.trim();
+  if (!text) return [];
+  const headings = [...text.matchAll(/(?:^|\n)[ \t]*(?:#{1,6}[ \t]*)?(?:(?:主线|方案|方向)[ \t]*[一二三123]|[123][.、．])[：:、. \t]*/g)]
+    .map((match) => match.index);
+  const jsonBoundaries = [...text.matchAll(/",\s*(?=")|},\s*(?={)/g)]
+    .map((match) => match.index + match[0].length);
+  const boundaries = headings.length >= 3 ? headings.slice(1, 3) : jsonBoundaries;
+  if (boundaries.length >= 2) {
+    const [first, second] = boundaries;
+    return [text.slice(0, first), text.slice(first, second), text.slice(second)];
+  }
+  // Unrecognizable formatting is still readable; rough thirds preserve the original text.
+  const chars = Array.from(text);
+  const size = Math.ceil(chars.length / 3);
+  return [0, size, size * 2].map((start) => chars.slice(start, start + size).join('')).filter(Boolean);
 }
 
 export function buildBlueprintSystemPrompt() {
-  return `你是长篇小说立项总编。根据作者的一句话想法生成 3 份可以支撑 80–200 章、20 万字以上正文的故事蓝图，不写正文，也不要把短篇梗扩写成虚假的长篇。
+  return `你帮助作者整理小说的主线大纲。主线就是全书的主体大纲，是后续分卷规划的起点；把作者已有的故事方向整理清楚即可，信息已经足够时允许保持简短。
 
-【长篇合格标准】
-1. 必须有可再生的故事引擎：它能持续制造新的选择、关系变化、代价和更高层阻力，而不是解决一次事件就结束。
-2. 必须规划 3–5 个卷级阶段。每个阶段都要改变局势、升级矛盾并产生不可逆转折，不能只是重复同一种任务。
-3. 必须保留至少 3 条发展速度不同的长期悬念、副线或关系线；它们应在不同阶段交叉和回收。
-4. 开篇钩子只能启动故事，不能提前消耗终局谜底。核心冲突在第一阶段结束后仍须产生新的层级。
-5. 三份方案必须有明显不同的主角欲望、核心阻力、长篇引擎和情绪体验，不能只替换姓名或时代。
-6. 避免空洞的“神秘组织”“命运齿轮”和没有代价的万能系统。每个扩展点必须来自人物选择、世界规则或利益冲突。
+作者已经确定故事方向、核心目标或主要发展脉络时，只返回 1 份忠实于原意的总纲，不凑三个方案，也不提供同义改写。
+只有作者尚未确定方向、仅给出零散意象或题材、或完全留空时，才返回 3 份核心行动与发展路径有实质区别的候选大纲。
 
-只输出合法 JSON：
-{"blueprints":[{"title":"书名","premise":"一句话故事前提","protagonist":{"identity":"故事层面的身份","desire":"持续推动行动的欲望","obstacle":"内外部核心阻力"},"setting":"时代、地点与关键世界规则","stakes":"失败会失去什么","opening":"第一章的具体起点与章末钩子","direction":"中长期发展与可选结局倾向","tone":"叙事气质与阅读体验","constraints":["必须遵守的创作约束"],"longForm":{"engine":"为什么解决一个问题后还会自然产生更大的问题；说明资源、关系、身份或规则如何持续变化","arcs":["第一阶段：目标、矛盾升级与不可逆转折","第二阶段：目标、矛盾升级与不可逆转折","第三阶段：目标、矛盾升级与不可逆转折"],"openThreads":["长期悬念或副线 1","长期悬念或副线 2","长期悬念或副线 3"]}}]}
+严格围绕作者已给出的事实、目标、题材和限制，保留人物数量与关系、核心事件、反派姓名、事件发生阶段及结局基调。必要时补足表达和已有信息之间的逻辑衔接；无法从原文确定的因果或细节保持开放，不用自行编造的设定填满。
+已有明确方向时，不强制新增贯穿目标、任务、阻碍、转折或结局，不规定扩写字数，不为了显得丰富而增加情节。作者尚未确定方向时可以提出候选故事，但仍需简洁，遵守作者已经给出的限制。
+作者给出了分卷安排时，在总纲中保留原有卷数与事件顺序，不按卷逐段扩写，也不生成详细卷纲或章纲；不能把后期危机提前到初识阶段，也不能将群像改成单一主角。
+只整理主体故事，不额外生成书名、人设表、世界百科、修炼等级表、支线或章节目录，也不预设全书字数。没有指定姓名时使用角色称谓即可。
 
-title、premise、opening 等摘要字段控制在 120 字以内；longForm 必须具体完整，不能用“逐步升级”“经历冒险”“最终揭晓真相”等空话代替。`;
+只输出 JSON，mainlines 的每一项是一份完整的主线大纲；分段换行须在 JSON 字符串内正确转义。已明确方向时使用单项数组：
+{"mainlines":["根据作者已有内容整理的简明主线大纲"]}
+尚未确定方向时，才在同一个 mainlines 数组中放入 3 份不同的大纲。`;
 }
 
-export async function generateBlueprintProposals({
-  apiSettings,
-  seed,
-  maxTokens,
-}: {
+export async function generateBlueprintProposals({ apiSettings, seed, maxTokens, contentBans, signal }: {
   apiSettings: ApiSettings;
   seed: string;
   maxTokens: number;
+  contentBans?: Partial<ContentBanFlags>;
+  signal?: AbortSignal;
 }): Promise<StoryBlueprint[]> {
-  const baseMessages = [
-    { role: 'system' as const, content: buildBlueprintSystemPrompt() },
-    {
-      role: 'user' as const,
-      content: seed.trim()
-        ? `作者的起点：${seed.trim()}`
-        : '作者目前完全没有想法。请提供三份类型、情绪和叙事驱动力都不同的原创故事蓝图。',
-    },
-  ];
-  const settings = {
-    apiSettings: { ...apiSettings, streamingEnabled: false, thinkingDisabled: true },
+  const response = await requestCompletionWithUsage({
+    apiSettings: { ...apiSettings, streamingEnabled: false },
     purpose: 'create-blueprint',
-    maxTokens: Math.max(1800, Math.min(Math.round(maxTokens), 4200)),
-    temperature: Math.max(0.8, Math.min(apiSettings.temperature, 1.05)),
-  };
-  const first = await requestCompletionWithUsage({ ...settings, messages: baseMessages });
-  let proposals: StoryBlueprint[] = [];
-  try { proposals = normalizeBlueprintProposals(parseJson(first.content)); } catch { /* Repair malformed output below. */ }
-  if (proposals.length >= 3) return proposals;
-
+    maxTokens,
+    signal,
+    messages: [
+      { role: 'system', content: [buildBlueprintSystemPrompt(), buildContentBanPrompt(contentBans)].filter(Boolean).join('\n\n') },
+      { role: 'user', content: seed.trim() ? `作者的想法：${seed.trim()}` : '我还没有具体想法，请给出三个不同方向的主线大纲。' },
+    ],
+  });
+  if (!response.content.trim()) throw new Error('模型没有返回主线内容，请重试。');
   try {
-    const repaired = await requestCompletionWithUsage({
-      ...settings,
-      temperature: Math.min(settings.temperature, 0.75),
-      messages: [
-        ...baseMessages,
-        { role: 'assistant', content: first.content },
-        {
-          role: 'user',
-          content: '上次方案未达到长篇承载标准，或 JSON 格式不完整。保留已有完整方案，仅补齐缺失内容并修复格式，完整输出最多 3 份蓝图：每份都要有具体的可再生故事引擎、至少 3 个内容不同且足够具体的卷级阶段、至少 3 条独立长期线索。不要解释，只输出完整 JSON。',
-        },
-      ],
-    });
-    const additions = normalizeBlueprintProposals(parseJson(repaired.content));
-    proposals = [...proposals, ...additions.filter((item) => !proposals.some((saved) => saved.title === item.title))].slice(0, 3);
+    const proposals = normalizeBlueprintProposals(JSON.parse(response.content));
+    if (proposals.length) return proposals;
   } catch (error) {
-    if (proposals.length === 0) throw error;
+    if (!(error instanceof SyntaxError)) throw error;
   }
-  if (proposals.length === 0) throw new Error('模型没有生成可用的长篇方案，请补充题材或人物方向后重试。');
-  return proposals;
+  return splitRawMainlines(response.content).map((premise) => ({
+    ...createEmptyBlueprint(), premise, unparsed: true,
+  }));
 }

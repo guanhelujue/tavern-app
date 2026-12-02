@@ -10,6 +10,7 @@ import {
 } from 'react';
 import {
   Animated,
+  Easing,
   Modal,
   Platform,
   Pressable,
@@ -36,6 +37,7 @@ import type { CharacterDossierV2 } from '@/types/character-dossier-v2';
 import type {
   NovelCastCharacter,
   NovelCharacterBiography,
+  NovelCharacterRelationship,
 } from '@/types/tavern';
 import { resolvePortraitDisplayUri } from '@/utils/character-card-portraits';
 import { normalizeAliases } from '@/utils/helpers';
@@ -46,9 +48,16 @@ import {
   switchCharacterDossierVariant,
 } from './model';
 import { CharacterBiographyPage } from './CharacterBiographyPage';
+import { CharacterRelationshipList } from './CharacterRelationshipList';
+import {
+  buildPlotStatePreview,
+  PLOT_GROUPS,
+  type PlotStateDraft,
+} from './plot-state-preview';
 import { useTheme } from '@/hooks/use-theme';
+import { useColorScheme } from '@/hooks/use-color-scheme';
 
-export type CharacterDossierBookPage = 'public' | 'private' | 'biography';
+export type CharacterDossierBookPage = 'public' | 'private' | 'biography' | 'relationships' | 'plot';
 
 type Props = {
   page: CharacterDossierBookPage;
@@ -60,6 +69,12 @@ type Props = {
     value: NovelCastCharacter[K],
   ) => void;
   onDossierChange: (dossier: CharacterDossierV2) => void;
+  plotState: PlotStateDraft;
+  onPlotStateChange: (key: keyof PlotStateDraft, value: string) => void;
+  relationships?: NovelCharacterRelationship[];
+  characters?: Pick<NovelCastCharacter, 'id' | 'name' | 'aliases'>[];
+  onRelationshipsChange?: (relationships: NovelCharacterRelationship[]) => void;
+  onCreateCharacter?: (name: string) => void;
   onImageRequest: (target: 'public' | 'private') => void;
   biographyGeneratingId?: string | null;
   onBiographyGenerate: (
@@ -142,6 +157,8 @@ function PaperField({
   onChangeText,
   onFocus,
   onBlur,
+  sendable = false,
+  editable = true,
 }: {
   label: string;
   value: string;
@@ -152,6 +169,8 @@ function PaperField({
   onChangeText: (value: string) => void;
   onFocus?: () => void;
   onBlur?: () => void;
+  sendable?: boolean;
+  editable?: boolean;
 }) {
   const visual = useContext(DossierVisualContext);
   return (
@@ -162,12 +181,14 @@ function PaperField({
         paired && compact && styles.fieldFull,
       ]}
     >
-      <Text style={[styles.fieldLabel, { color: visual.muted }]}>{label}</Text>
+      <Text style={[styles.fieldLabel, { color: visual.muted }]}>{label}{sendable ? ' ✓' : ''}</Text>
       <TextInput
         value={value}
+        editable={editable}
         onChangeText={onChangeText}
         onFocus={onFocus}
         onBlur={onBlur}
+        accessibilityLabel={label}
         multiline={multiline}
         textAlignVertical={multiline ? 'top' : 'center'}
         placeholder={placeholder}
@@ -187,6 +208,8 @@ function PaperField({
   );
 }
 
+const MobilePortraitBackdropContext = createContext(false);
+
 function MobileDossierField({
   label,
   value,
@@ -195,6 +218,8 @@ function MobileDossierField({
   onChangeText,
   onFocus,
   onBlur,
+  sendable = false,
+  editable = true,
 }: {
   label: string;
   value: string;
@@ -203,13 +228,23 @@ function MobileDossierField({
   onChangeText: (value: string) => void;
   onFocus?: () => void;
   onBlur?: () => void;
+  sendable?: boolean;
+  editable?: boolean;
 }) {
   const theme = useTheme();
+  const isDark = useColorScheme() === 'dark';
+  const hasPortraitBackdrop = useContext(MobilePortraitBackdropContext);
+  const inputBg = hasPortraitBackdrop
+    ? isDark
+      ? 'rgba(18, 16, 14, 0.56)'
+      : 'rgba(255, 252, 246, 0.64)'
+    : theme.backgroundElement;
   return (
     <View style={styles.mobileField}>
-      <Text style={[styles.mobileFieldLabel, { color: theme.text }]}>{label}</Text>
+      <Text style={[styles.mobileFieldLabel, { color: theme.text }]}>{label}{sendable ? ' ✓' : ''}</Text>
       <TextInput
         accessibilityLabel={label}
+        editable={editable}
         value={value}
         onChangeText={onChangeText}
         onFocus={onFocus}
@@ -218,7 +253,11 @@ function MobileDossierField({
         textAlignVertical={multiline ? 'top' : 'center'}
         placeholder={placeholder}
         placeholderTextColor={theme.textMuted}
-        style={[styles.mobileInput, { color: theme.text, borderColor: theme.border, backgroundColor: theme.backgroundElement }, multiline && styles.mobileInputMultiline]}
+        style={[
+          styles.mobileInput,
+          { color: theme.text, borderColor: theme.border, backgroundColor: inputBg },
+          multiline && styles.mobileInputMultiline,
+        ]}
       />
     </View>
   );
@@ -227,11 +266,9 @@ function MobileDossierField({
 function SectionHeading({
   index,
   title,
-  caption,
 }: {
   index: string;
   title: string;
-  caption: string;
 }) {
   const visual = useContext(DossierVisualContext);
   return (
@@ -252,9 +289,6 @@ function SectionHeading({
         <Text style={[styles.sectionTitle, { color: visual.ink }]}>
           {title}
         </Text>
-        <Text style={[styles.sectionCaption, { color: visual.muted }]}>
-          {caption}
-        </Text>
       </View>
     </View>
   );
@@ -265,15 +299,33 @@ function PortraitPageActions({
   privatePage,
   onEdit,
   onPreview,
+  onPeek,
 }: {
   uri: string;
   privatePage?: boolean;
   onEdit: () => void;
   onPreview: () => void;
+  onPeek?: () => void;
 }) {
   const visual = useContext(DossierVisualContext);
   return (
     <View style={styles.portraitPageActions}>
+      {uri && onPeek ? (
+        <Pressable
+          onPress={onPeek}
+          accessibilityRole="button"
+          accessibilityLabel={privatePage ? '隐藏文字欣赏私密图' : '隐藏文字欣赏立绘'}
+          style={({ pressed }) => [
+            styles.portraitPageAction,
+            { borderColor: visual.accent, backgroundColor: visual.stampFill },
+            pressed && styles.pressed,
+          ]}
+        >
+          <Text style={[styles.portraitPageActionText, { color: visual.accent }]}>
+            隐字赏图
+          </Text>
+        </Pressable>
+      ) : null}
       <Pressable
         onPress={uri ? onPreview : onEdit}
         accessibilityRole="button"
@@ -293,7 +345,7 @@ function PortraitPageActions({
         ]}
       >
         <Text style={[styles.portraitPageActionText, { color: visual.ink }]}>
-          {uri ? '查看全图' : privatePage ? '添加私密图' : '添加整页立绘'}
+          {uri ? '放大保存' : privatePage ? '添加私密图' : '添加整页立绘'}
         </Text>
       </Pressable>
       {uri ? (
@@ -533,14 +585,21 @@ export function CharacterDossierBook({
   dossier,
   onDraftChange,
   onDossierChange,
+  plotState,
+  onPlotStateChange,
+  relationships = [],
+  characters = [],
+  onRelationshipsChange,
+  onCreateCharacter,
   onImageRequest,
   biographyGeneratingId = null,
   onBiographyGenerate,
   onBiographyUpdate,
   onBiographyDelete,
 }: Props) {
-  const { width } = useWindowDimensions();
+  const { width, height: windowHeight } = useWindowDimensions();
   const theme = useTheme();
+  const isDark = useColorScheme() === 'dark';
   const motionEnabled = useTavernStore((state) => state.appearanceSettings.motionEnabled);
   const compact = width < 920;
   const visual =
@@ -548,7 +607,15 @@ export function CharacterDossierBook({
       ? NOCTURNE_VISUAL
       : COLLECTION_VISUAL;
   const [turn] = useState(() => new Animated.Value(1));
+  const [peekAnim] = useState(() => new Animated.Value(0));
+  const [peekState, setPeekState] = useState<{
+    active: boolean;
+    page: CharacterDossierBookPage;
+    uri: string;
+  }>({ active: false, page, uri: '' });
   const [previewImage, setPreviewImage] = useState<PreviewImage | null>(null);
+  const [plotPreviewOpen, setPlotPreviewOpen] = useState(false);
+  const [plotEditing, setPlotEditing] = useState(false);
   const canonicalAliases = (draft.aliases ?? []).join('、');
   const [aliasesInput, setAliasesInput] = useState<string | null>(null);
   const pageMeta =
@@ -556,7 +623,11 @@ export function CharacterDossierBook({
       ? { number: '01', title: '公开信息', access: '可公开调阅' }
       : page === 'private'
         ? { number: '02', title: '私密信息', access: '限制调阅' }
-        : { number: '03', title: '人物小传', access: '独立阅读' };
+        : page === 'biography'
+          ? { number: '03', title: '人物小传', access: '独立阅读' }
+          : page === 'relationships'
+            ? { number: '04', title: '人物关系', access: '' }
+            : { number: '05', title: '剧情态', access: '当前有效状态' };
 
   useEffect(() => {
     turn.stopAnimation();
@@ -676,6 +747,121 @@ export function CharacterDossierBook({
       : page === 'private'
         ? privatePortrait
         : '';
+  const peekPortrait =
+    peekState.active &&
+    peekState.page === page &&
+    peekState.uri === pagePortrait &&
+    Boolean(pagePortrait);
+
+  useEffect(() => {
+    peekAnim.stopAnimation();
+    Animated.timing(peekAnim, {
+      toValue: peekPortrait ? 1 : 0,
+      duration: motionEnabled ? 240 : 0,
+      easing: Easing.out(Easing.cubic),
+      useNativeDriver: true,
+    }).start();
+  }, [motionEnabled, peekAnim, peekPortrait]);
+
+  const openPeekPortrait = useCallback(() => {
+    if (!pagePortrait) return;
+    setPeekState({ active: true, page, uri: pagePortrait });
+  }, [page, pagePortrait]);
+
+  const closePeekPortrait = useCallback(() => {
+    setPeekState((current) => (current.active ? { ...current, active: false } : current));
+  }, []);
+
+  const mobileStageHeight = Math.max(540, Math.round(windowHeight * 0.74));
+  const webBaseFigureOpacity = compact ? 0.16 : visual.nocturne ? 0.24 : 0.2;
+  const webBaseAtmosphereOpacity = compact ? 0.035 : visual.nocturne ? 0.085 : 0.045;
+  const mobileBaseFigureOpacity = isDark ? 0.3 : 0.26;
+  const mobileBaseAtmosphereOpacity = isDark ? 0.12 : 0.08;
+
+  const peekTextMotion = useMemo(
+    () => ({
+      opacity: peekAnim.interpolate({
+        inputRange: [0, 1],
+        outputRange: [1, 0],
+      }),
+      transform: [
+        {
+          translateY: peekAnim.interpolate({
+            inputRange: [0, 1],
+            outputRange: [0, 10],
+          }),
+        },
+      ],
+    }),
+    [peekAnim],
+  );
+
+  const mobilePortraitFigureMotion = useMemo(
+    () => ({
+      opacity: peekAnim.interpolate({
+        inputRange: [0, 1],
+        outputRange: [mobileBaseFigureOpacity, 1],
+      }),
+      transform: [
+        {
+          scale: peekAnim.interpolate({
+            inputRange: [0, 1],
+            outputRange: [0.985, 1],
+          }),
+        },
+      ],
+    }),
+    [mobileBaseFigureOpacity, peekAnim],
+  );
+
+  const mobilePortraitAtmosphereMotion = useMemo(
+    () => ({
+      opacity: peekAnim.interpolate({
+        inputRange: [0, 1],
+        outputRange: [mobileBaseAtmosphereOpacity, 0.28],
+      }),
+    }),
+    [mobileBaseAtmosphereOpacity, peekAnim],
+  );
+
+  const webPortraitFigureMotion = useMemo(
+    () => ({
+      opacity: peekAnim.interpolate({
+        inputRange: [0, 1],
+        outputRange: [webBaseFigureOpacity, 1],
+      }),
+      transform: [
+        {
+          scale: peekAnim.interpolate({
+            inputRange: [0, 1],
+            outputRange: [0.988, 1],
+          }),
+        },
+      ],
+    }),
+    [peekAnim, webBaseFigureOpacity],
+  );
+
+  const webPortraitAtmosphereMotion = useMemo(
+    () => ({
+      opacity: peekAnim.interpolate({
+        inputRange: [0, 1],
+        outputRange: [webBaseAtmosphereOpacity, 0.24],
+      }),
+    }),
+    [peekAnim, webBaseAtmosphereOpacity],
+  );
+
+  const peekOverlayMotion = useMemo(
+    () => ({
+      opacity: peekAnim.interpolate({
+        inputRange: [0, 0.3, 1],
+        outputRange: [0, 0.2, 1],
+      }),
+    }),
+    [peekAnim],
+  );
+
   const portraitVeil = pagePortrait
     ? {
         backgroundColor: visual.nocturne
@@ -702,22 +888,150 @@ export function CharacterDossierBook({
     } as CharacterDossierV2);
   }
 
+  const plotPreview = buildPlotStatePreview(
+    [{ id: draft.id, plot: plotState }],
+    [draft.id],
+    '',
+  );
+  const plotFieldSendable = (key: keyof PlotStateDraft) => Boolean(plotState[key].trim());
+  const relationshipList = (
+    <View style={styles.plotRelations}>
+      <CharacterRelationshipList
+        key={draft.id}
+        characterId={draft.id}
+        relationships={relationships}
+        characters={characters}
+        onChange={onRelationshipsChange}
+      onCreateCharacter={onCreateCharacter}
+        palette={Platform.OS === 'web'
+          ? { text: visual.ink, muted: visual.muted, border: visual.rule, accent: visual.accent, surface: visual.fieldFill }
+          : { text: theme.text, muted: theme.textMuted, border: theme.border, accent: theme.primary, surface: theme.backgroundElement }}
+      />
+    </View>
+  );
+
   if (Platform.OS !== 'web') {
+    const mobileHasBackdrop = Boolean(pagePortrait);
     return (
       <DossierVisualContext.Provider value={visual}>
-        <View style={[styles.mobileRoot, { backgroundColor: theme.background }]}>
-          <View style={[styles.mobileIdentity, { borderBottomColor: theme.border }]}>
-            {publicPortrait ? <Image source={publicPortrait} contentFit="cover" style={styles.mobileAvatar} /> : <View style={[styles.mobileAvatar, { backgroundColor: theme.primaryContainer }]} />}
-            <View style={styles.mobileIdentityCopy}>
-              <Text style={[styles.mobileName, { color: theme.text }]}>{draft.name.trim() || '未命名角色'}</Text>
-              <Text style={[styles.mobileSubtitle, { color: theme.textMuted }]}>{pageMeta.title} · {pageMeta.access}</Text>
-            </View>
-            {page !== 'biography' ? <View style={styles.mobileImageActions}>
-              <Pressable accessibilityRole="button" onPress={() => pagePortrait ? setPreviewImage({ uri: pagePortrait, privatePage: page === 'private' }) : onImageRequest(page)} style={[styles.mobileImageAction, { borderColor: theme.border }]}><Text style={[styles.mobileImageActionText, { color: theme.primary }]}>{pagePortrait ? '查看' : '添加图'}</Text></Pressable>
-              {pagePortrait ? <Pressable accessibilityRole="button" onPress={() => onImageRequest(page)} style={[styles.mobileImageAction, { borderColor: theme.border }]}><Text style={[styles.mobileImageActionText, { color: theme.primary }]}>更换</Text></Pressable> : null}
-            </View> : null}
-          </View>
-          <View style={styles.mobilePageBody}>
+        <MobilePortraitBackdropContext.Provider value={mobileHasBackdrop}>
+          <View
+            style={[
+              styles.mobileRoot,
+              { backgroundColor: theme.background },
+              mobileHasBackdrop && styles.mobileRootWithPortrait,
+              mobileHasBackdrop && { minHeight: mobileStageHeight },
+              peekPortrait && { height: mobileStageHeight, overflow: 'hidden' },
+            ]}>
+            {pagePortrait ? (
+              <View
+                pointerEvents="none"
+                style={[styles.mobilePortraitBackdrop, { height: mobileStageHeight }]}>
+                <Animated.View style={[StyleSheet.absoluteFill, mobilePortraitAtmosphereMotion]}>
+                  <Image
+                    source={pagePortrait}
+                    contentFit="cover"
+                    contentPosition="top center"
+                    blurRadius={24}
+                    style={styles.mobilePortraitImage}
+                  />
+                </Animated.View>
+                <Animated.View style={[StyleSheet.absoluteFill, mobilePortraitFigureMotion]}>
+                  <Image
+                    source={pagePortrait}
+                    contentFit="contain"
+                    contentPosition="top center"
+                    style={styles.mobilePortraitImage}
+                  />
+                </Animated.View>
+              </View>
+            ) : null}
+
+            <Animated.View
+              pointerEvents={peekPortrait ? 'none' : 'auto'}
+              style={[styles.mobileContentLayer, peekTextMotion]}>
+              <View
+                style={[
+                  styles.mobileIdentity,
+                  { borderBottomColor: theme.border },
+                  mobileHasBackdrop && {
+                    backgroundColor: isDark
+                      ? 'rgba(18, 16, 14, 0.44)'
+                      : 'rgba(255, 252, 246, 0.56)',
+                    borderRadius: 14,
+                    paddingHorizontal: Spacing.two,
+                    paddingTop: Spacing.two,
+                  },
+                ]}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={pagePortrait ? '隐藏文字欣赏角色图片' : '角色头像'}
+                  disabled={!pagePortrait}
+                  onPress={openPeekPortrait}>
+                  {pagePortrait || publicPortrait ? (
+                    <Image
+                      source={pagePortrait || publicPortrait}
+                      contentFit="cover"
+                      contentPosition="top center"
+                      style={styles.mobileAvatar}
+                    />
+                  ) : (
+                    <View style={[styles.mobileAvatar, { backgroundColor: theme.primaryContainer }]} />
+                  )}
+                </Pressable>
+                <View style={styles.mobileIdentityCopy}>
+                  <Text style={[styles.mobileName, { color: theme.text }]}>{draft.name.trim() || '未命名角色'}</Text>
+                  <Text style={[styles.mobileSubtitle, { color: theme.textMuted }]}>{[pageMeta.title, pageMeta.access].filter(Boolean).join(' · ')}</Text>
+                </View>
+                {page === 'public' || page === 'private' ? (
+                  <View style={styles.mobileImageActions}>
+                    {pagePortrait ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel="隐藏文字欣赏完整角色图片"
+                        onPress={openPeekPortrait}
+                        style={[
+                          styles.mobileImageAction,
+                          {
+                            borderColor: theme.primary,
+                            backgroundColor: isDark ? 'rgba(28,24,20,0.72)' : 'rgba(255,252,246,0.82)',
+                          },
+                        ]}>
+                        <Text style={[styles.mobileImageActionText, { color: theme.primary }]}>赏图</Text>
+                      </Pressable>
+                    ) : null}
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => pagePortrait ? setPreviewImage({ uri: pagePortrait, privatePage: page === 'private' }) : onImageRequest(page)}
+                      style={[
+                        styles.mobileImageAction,
+                        {
+                          borderColor: theme.border,
+                          backgroundColor: mobileHasBackdrop
+                            ? isDark ? 'rgba(24,22,20,0.62)' : 'rgba(255,252,246,0.72)'
+                            : 'transparent',
+                        },
+                      ]}>
+                      <Text style={[styles.mobileImageActionText, { color: theme.primary }]}>{pagePortrait ? '放大' : '添加图'}</Text>
+                    </Pressable>
+                    {pagePortrait ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        onPress={() => onImageRequest(page)}
+                        style={[
+                          styles.mobileImageAction,
+                          {
+                            borderColor: theme.border,
+                            backgroundColor: isDark ? 'rgba(24,22,20,0.62)' : 'rgba(255,252,246,0.72)',
+                          },
+                        ]}>
+                        <Text style={[styles.mobileImageActionText, { color: theme.primary }]}>更换</Text>
+                      </Pressable>
+                    ) : null}
+                  </View>
+                ) : null}
+              </View>
+              <View style={styles.mobilePageBody}>
             {page === 'public' ? <>
               <View style={styles.mobileFieldGrid}>
                 <MobileDossierField label="姓名" value={draft.name} placeholder="角色姓名" onChangeText={(value) => onDraftChange('name', value)} />
@@ -740,7 +1054,7 @@ export function CharacterDossierBook({
               <MobileDossierField label="穿衣风格" value={dossier.public.clothingStyle} placeholder="日常、工作、正式、居家与更换习惯" multiline onChangeText={(value) => updatePublic('clothingStyle', value)} />
               <MobileDossierField label="公开侧写" value={dossier.public.personalityAndLife} placeholder="性格、情绪表达、习惯、作息、爱好与口头禅" multiline onChangeText={(value) => updatePublic('personalityAndLife', value)} />
             </> : page === 'private' ? <>
-              <View style={[styles.mobileNotice, { backgroundColor: theme.primaryContainer, borderColor: theme.primary }]}><Text style={[styles.mobileNoticeTitle, { color: theme.primary }]}>{dossier.private.variant === 'male' ? '男性私密档案' : '女性私密档案'}</Text><Text style={[styles.mobileNoticeText, { color: theme.textMuted }]}>与公开立绘分开保存，只记录对人物和叙事有意义的内容。</Text></View>
+              <View style={[styles.mobileNotice, { backgroundColor: theme.primaryContainer, borderColor: theme.primary }]}><Text style={[styles.mobileNoticeTitle, { color: theme.primary }]}>{dossier.private.variant === 'male' ? '男性私密档案' : '女性私密档案'}</Text></View>
               {dossier.private.variant === 'male' ? <>
                 <MobileDossierField label="阴茎" value={dossier.private.penis} placeholder="身体事实与辨识特征" multiline onChangeText={(value) => updatePrivate('penis', value)} />
                 <MobileDossierField label="睾丸、阴囊与阴毛" value={dossier.private.testiclesAndPubicHair} placeholder="外观、体毛、修整与清洁习惯" multiline onChangeText={(value) => updatePrivate('testiclesAndPubicHair', value)} />
@@ -754,10 +1068,63 @@ export function CharacterDossierBook({
               </>}
               <MobileDossierField label="性生理反应" value={dossier.private.sexualResponse} placeholder="唤起、呼吸、肌肉反应、敏感区域与恢复" multiline onChangeText={(value) => updatePrivate('sexualResponse', value)} />
               <MobileDossierField label="经验、偏好与习惯" value={dossier.private.intimacyProfile} placeholder="取向、经验、角色倾向与边界" multiline onChangeText={(value) => updatePrivate('intimacyProfile', value)} />
+            </> : page === 'relationships' ? relationshipList : page === 'plot' ? <>
+              <Pressable accessibilityRole="button" onPress={() => setPlotEditing((value) => !value)}><Text style={{ color: theme.primary }}>{plotEditing ? '完成纠错' : '纠错 / 编辑剧情态'}</Text></Pressable>
+              {PLOT_GROUPS.map((group) => <View key={group.title} style={styles.mobilePlotGroup}>
+                <Text style={[styles.mobileSectionTitle, { color: theme.text }]}>{group.title}</Text>
+                {group.fields.map((field) => <MobileDossierField key={field.key} label={field.label} value={plotState[field.key]} placeholder="填写当前剧情状态" multiline={field.multiline} sendable={plotFieldSendable(field.key)} editable={plotEditing} onChangeText={(value) => onPlotStateChange(field.key, value)} />)}
+              </View>)}
+              <View style={[styles.mobilePreviewBlock, { borderColor: theme.border }]}>
+                <Pressable accessibilityRole="button" accessibilityLabel="输入预览" accessibilityState={{ expanded: plotPreviewOpen }} onPress={() => setPlotPreviewOpen((open) => !open)} style={({ pressed }) => [styles.plotPreviewToggle, pressed && { opacity: 0.7 }]}>
+                  <Text style={[styles.mobileSectionTitle, { color: theme.text }]}>输入预览</Text>
+                  <Text style={{ color: theme.primary }}>{plotPreviewOpen ? '收起 −' : '展开 ＋'}</Text>
+                </Pressable>
+                {plotPreviewOpen ? <>
+                  <TextInput editable={plotEditing} testID="plot-model-input-preview" accessibilityLabel="本角色模型输入覆盖" value={plotState.inputOverride || plotPreview} onChangeText={(value) => onPlotStateChange('inputOverride', value)} multiline placeholder="可编辑本角色输入" placeholderTextColor={theme.textMuted} style={[styles.mobilePreviewText, styles.plotOverrideInput, { color: theme.text, borderColor: theme.border }]} />
+                  {plotEditing && plotState.inputOverride.trim() ? <Pressable accessibilityRole="button" onPress={() => onPlotStateChange('inputOverride', '')}><Text style={{ color: theme.primary }}>恢复自动</Text></Pressable> : null}
+                </> : null}
+              </View>
             </> : <CharacterBiographyPage entries={draft.biographies ?? []} palette={visual} generatingId={biographyGeneratingId} onGenerate={onBiographyGenerate} onUpdate={onBiographyUpdate} onDelete={onBiographyDelete} />}
+              </View>
+            </Animated.View>
+
+            {peekPortrait && pagePortrait ? (
+              <Animated.View style={[styles.peekDismissOverlay, peekOverlayMotion]}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="轻触恢复档案文字"
+                  onPress={closePeekPortrait}
+                  style={styles.peekDismissTouchArea}>
+                  <View style={styles.peekFloatingBar}>
+                    <Text style={styles.peekFloatingHint}>轻触任意处恢复档案</Text>
+                    <View style={styles.peekFloatingActions}>
+                      <Pressable
+                        accessibilityRole="button"
+                        onPress={(event) => {
+                          event.stopPropagation();
+                          setPreviewImage({ uri: pagePortrait, privatePage: page === 'private' });
+                        }}
+                        style={styles.peekFloatingChip}>
+                        <Text style={styles.peekFloatingChipText}>放大保存</Text>
+                      </Pressable>
+                      <Pressable
+                        accessibilityRole="button"
+                        onPress={(event) => {
+                          event.stopPropagation();
+                          closePeekPortrait();
+                          onImageRequest(page === 'private' ? 'private' : 'public');
+                        }}
+                        style={styles.peekFloatingChip}>
+                        <Text style={styles.peekFloatingChipText}>更换</Text>
+                      </Pressable>
+                    </View>
+                  </View>
+                </Pressable>
+              </Animated.View>
+            ) : null}
           </View>
-        </View>
-        {previewImage ? <ImmersivePortraitViewer image={previewImage} onClose={() => setPreviewImage(null)} onEdit={(privatePage) => { setPreviewImage(null); onImageRequest(privatePage ? 'private' : 'public'); }} /> : null}
+          {previewImage ? <ImmersivePortraitViewer image={previewImage} onClose={() => setPreviewImage(null)} onEdit={(privatePage) => { setPreviewImage(null); onImageRequest(privatePage ? 'private' : 'public'); }} /> : null}
+        </MobilePortraitBackdropContext.Provider>
       </DossierVisualContext.Provider>
     );
   }
@@ -811,32 +1178,42 @@ export function CharacterDossierBook({
               pointerEvents="none"
               style={[
                 styles.portraitPageLayer,
-                compact && styles.portraitPageLayerCompact,
+                compact && !peekPortrait && styles.portraitPageLayerCompact,
               ]}
             >
-              <Image
-                source={pagePortrait}
-                contentFit="cover"
-                contentPosition="top center"
-                blurRadius={24}
-                style={[
-                  styles.portraitPageAtmosphere,
-                  compact && styles.portraitPageAtmosphereCompact,
-                  visual.nocturne && styles.portraitPageAtmosphereNocturne,
-                ]}
-              />
-              <Image
-                source={pagePortrait}
-                contentFit="contain"
-                contentPosition="top center"
-                style={[
-                  styles.portraitPageFigure,
-                  compact && styles.portraitPageFigureCompact,
-                  visual.nocturne && styles.portraitPageFigureNocturne,
-                ]}
-              />
+              <Animated.View style={[StyleSheet.absoluteFill, webPortraitAtmosphereMotion]}>
+                <Image
+                  source={pagePortrait}
+                  contentFit="cover"
+                  contentPosition="top center"
+                  blurRadius={24}
+                  style={[
+                    styles.portraitPageAtmosphere,
+                    compact && styles.portraitPageAtmosphereCompact,
+                    visual.nocturne && styles.portraitPageAtmosphereNocturne,
+                    { opacity: 1 },
+                  ]}
+                />
+              </Animated.View>
+              <Animated.View style={[StyleSheet.absoluteFill, webPortraitFigureMotion]}>
+                <Image
+                  source={pagePortrait}
+                  contentFit="contain"
+                  contentPosition="top center"
+                  style={[
+                    styles.portraitPageFigure,
+                    compact && styles.portraitPageFigureCompact,
+                    visual.nocturne && styles.portraitPageFigureNocturne,
+                    { opacity: 1 },
+                  ]}
+                />
+              </Animated.View>
             </View>
           ) : null}
+          <Animated.View
+            pointerEvents={peekPortrait ? 'none' : 'auto'}
+            style={[styles.webDossierChrome, peekTextMotion]}
+          >
           <View
             pointerEvents="none"
             style={[styles.innerBezel, { borderColor: visual.rule }]}
@@ -877,7 +1254,7 @@ export function CharacterDossierBook({
                 ]}
               />
               <Text style={[styles.edgeTelemetryText, { color: visual.muted }]}>
-                03—{pageMeta.number}
+                05—{pageMeta.number}
               </Text>
             </View>
           ) : null}
@@ -923,6 +1300,7 @@ export function CharacterDossierBook({
                 <PortraitPageActions
                   uri={pagePortrait}
                   privatePage={page === 'private'}
+                  onPeek={openPeekPortrait}
                   onEdit={() => onImageRequest(page)}
                   onPreview={() =>
                     setPreviewImage({
@@ -932,7 +1310,7 @@ export function CharacterDossierBook({
                   }
                 />
               ) : null}
-              <View
+              {pageMeta.access ? <View
                 style={[
                   styles.confidentialTag,
                   {
@@ -952,7 +1330,7 @@ export function CharacterDossierBook({
                 >
                   {pageMeta.access}
                 </Text>
-              </View>
+              </View> : null}
             </View>
           </View>
 
@@ -993,7 +1371,6 @@ export function CharacterDossierBook({
                   <SectionHeading
                     index="A"
                     title="基础档案"
-                    caption="出生、籍贯、居住与所属信息"
                   />
                   <View
                     style={[
@@ -1070,7 +1447,6 @@ export function CharacterDossierBook({
                   <SectionHeading
                     index="B"
                     title="身体记录"
-                    caption="常用数值直接可见，其余比例、伤病与健康信息合并记录"
                   />
                   <View
                     style={[
@@ -1132,7 +1508,6 @@ export function CharacterDossierBook({
                   <SectionHeading
                     index="C"
                     title="外观与衣着"
-                    caption="外貌单列；所有服装压缩成一个场景化字段"
                   />
                   <PaperField
                     label="长相与五官"
@@ -1154,7 +1529,6 @@ export function CharacterDossierBook({
                   <SectionHeading
                     index="D"
                     title="性格与生活"
-                    caption="把性格、习惯、作息、喜好与说话印象放在同一处"
                   />
                   <PaperField
                     label="公开侧写"
@@ -1191,14 +1565,6 @@ export function CharacterDossierBook({
                         ? '男性私密档案'
                         : '女性私密档案'}
                     </Text>
-                    <Text
-                      style={[
-                        styles.privateNoticeText,
-                        { color: visual.muted },
-                      ]}
-                    >
-                      与公开立绘分开保存。字段允许直接、具体，但只记录对人物和叙事有意义的内容。
-                    </Text>
                   </View>
                 </View>
 
@@ -1208,7 +1574,6 @@ export function CharacterDossierBook({
                       <SectionHeading
                         index="A"
                         title="男性私密身体"
-                        caption="静态身体事实，不与偏好和行为混写"
                       />
                       <PaperField
                         label="阴茎"
@@ -1248,7 +1613,6 @@ export function CharacterDossierBook({
                       <SectionHeading
                         index="A"
                         title="女性私密身体"
-                        caption="静态身体事实，不与偏好和行为混写"
                       />
                       <PaperField
                         label="胸部与身体"
@@ -1286,7 +1650,6 @@ export function CharacterDossierBook({
                   <SectionHeading
                     index="B"
                     title="反应与亲密"
-                    caption="动态反应、经验和边界分开记录"
                   />
                   <PaperField
                     label="性生理反应"
@@ -1308,6 +1671,47 @@ export function CharacterDossierBook({
                   />
                 </View>
               </>
+            ) : page === 'relationships' ? (
+              <View style={[styles.archiveLedger, portraitVeil]}>
+                {relationshipList}
+              </View>
+            ) : page === 'plot' ? (
+              <>
+              <Pressable accessibilityRole="button" onPress={() => setPlotEditing((value) => !value)}><Text style={{ color: visual.accent }}>{plotEditing ? '完成纠错' : '纠错 / 编辑剧情态'}</Text></Pressable>
+              <View style={[styles.archiveLedger, portraitVeil]}>
+                {PLOT_GROUPS.map((group) => (
+                  <View key={group.title}>
+                    <SectionHeading index={group.title === '当前人物' ? 'A' : group.title === '性格与表达' ? 'B' : 'C'} title={group.title} />
+                    <View style={[styles.fieldGrid, compact && styles.fieldGridCompact]}>
+                      {group.fields.map((field) => (
+                        <PaperField
+                          key={field.key}
+                          label={field.label}
+                          value={plotState[field.key]}
+                          placeholder="填写当前剧情状态"
+                          multiline={field.multiline}
+                          paired
+                          compact={compact}
+                          sendable={plotFieldSendable(field.key)}
+                          editable={plotEditing}
+                          onChangeText={(value) => onPlotStateChange(field.key, value)}
+                        />
+                      ))}
+                    </View>
+                  </View>
+                ))}
+                <View style={[styles.plotPreview, { borderColor: visual.rule }]}>
+                  <Pressable accessibilityRole="button" accessibilityLabel="输入预览" accessibilityState={{ expanded: plotPreviewOpen }} onPress={() => setPlotPreviewOpen((open) => !open)} style={({ pressed }) => [styles.plotPreviewToggle, pressed && { opacity: 0.7 }]}>
+                    <Text style={[styles.plotPreviewTitle, { color: visual.ink }]}>输入预览</Text>
+                    <Text style={{ color: visual.accent }}>{plotPreviewOpen ? '收起 −' : '展开 ＋'}</Text>
+                  </Pressable>
+                  {plotPreviewOpen ? <>
+                    <TextInput editable={plotEditing} testID="plot-model-input-preview" accessibilityLabel="本角色模型输入覆盖" value={plotState.inputOverride || plotPreview} onChangeText={(value) => onPlotStateChange('inputOverride', value)} multiline placeholder="可编辑本角色输入" placeholderTextColor={visual.muted} style={[styles.plotPreviewText, styles.plotOverrideInput, { color: visual.ink, borderColor: visual.rule }]} />
+                    {plotEditing && plotState.inputOverride.trim() ? <Pressable accessibilityRole="button" onPress={() => onPlotStateChange('inputOverride', '')}><Text style={{ color: visual.accent }}>恢复自动</Text></Pressable> : null}
+                  </> : null}
+                </View>
+              </View>
+              </>
             ) : (
               <CharacterBiographyPage
                 entries={draft.biographies ?? []}
@@ -1327,9 +1731,44 @@ export function CharacterDossierBook({
                 : 'ARCHIVE OF PERSONAE'}
             </Text>
             <Text style={[styles.pageNumber, { color: visual.ink }]}>
-              {pageMeta.number} / 03
+              {pageMeta.number} / 05
             </Text>
           </View>
+          </Animated.View>
+          {peekPortrait && pagePortrait ? (
+            <Animated.View style={[styles.peekDismissOverlay, peekOverlayMotion]}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="轻触恢复档案文字"
+                onPress={closePeekPortrait}
+                style={styles.peekDismissTouchArea}>
+                <View style={styles.peekFloatingBar}>
+                  <Text style={styles.peekFloatingHint}>轻触任意处恢复档案</Text>
+                  <View style={styles.peekFloatingActions}>
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={(event) => {
+                        event.stopPropagation();
+                        setPreviewImage({ uri: pagePortrait, privatePage: page === 'private' });
+                      }}
+                      style={styles.peekFloatingChip}>
+                      <Text style={styles.peekFloatingChipText}>放大保存</Text>
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={(event) => {
+                        event.stopPropagation();
+                        closePeekPortrait();
+                        onImageRequest(page === 'private' ? 'private' : 'public');
+                      }}
+                      style={styles.peekFloatingChip}>
+                      <Text style={styles.peekFloatingChipText}>更换</Text>
+                    </Pressable>
+                  </View>
+                </View>
+              </Pressable>
+            </Animated.View>
+          ) : null}
           <View
             pointerEvents="none"
             style={[styles.foldCorner, { borderTopColor: visual.corner }]}
@@ -1352,15 +1791,77 @@ export function CharacterDossierBook({
 }
 
 const styles = StyleSheet.create({
-  mobileRoot: { width: '100%', gap: Spacing.three },
+  mobileRoot: { width: '100%', gap: Spacing.three, position: 'relative' },
+  mobileRootWithPortrait: { borderRadius: 16, overflow: 'hidden' },
+  mobilePortraitBackdrop: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    overflow: 'hidden',
+  },
+  mobilePortraitImage: { width: '100%', height: '100%' },
+  mobileContentLayer: { width: '100%', gap: Spacing.three, zIndex: 1 },
+  webDossierChrome: { gap: Spacing.three, zIndex: 1 },
+  peekDismissOverlay: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    zIndex: 20,
+  },
+  peekDismissTouchArea: {
+    flex: 1,
+    justifyContent: 'flex-end',
+    alignItems: 'center',
+    paddingHorizontal: Spacing.three,
+    paddingBottom: Spacing.three,
+  },
+  peekFloatingBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    flexWrap: 'wrap',
+    gap: Spacing.two,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderRadius: 999,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(238,230,216,0.28)',
+    backgroundColor: 'rgba(15,13,11,0.78)',
+  },
+  peekFloatingHint: {
+    color: '#f0e8db',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  peekFloatingActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  peekFloatingChip: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 999,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(201,170,120,0.55)',
+    backgroundColor: 'rgba(201,170,120,0.18)',
+  },
+  peekFloatingChipText: {
+    color: '#f3e5cc',
+    fontSize: 11,
+    fontWeight: '700',
+  },
   mobileIdentity: { minHeight: 76, flexDirection: 'row', alignItems: 'center', gap: Spacing.two, borderBottomWidth: StyleSheet.hairlineWidth, paddingBottom: Spacing.two },
   mobileAvatar: { width: 56, height: 56, borderRadius: 28 },
   mobileIdentityCopy: { flex: 1, gap: 3 },
   mobileName: { fontSize: 22, lineHeight: 28, fontWeight: '700' },
   mobileSubtitle: { fontSize: 13, lineHeight: 18 },
-  mobileImageAction: { minHeight: 48, minWidth: 58, borderWidth: 1, borderRadius: 12, alignItems: 'center', justifyContent: 'center', paddingHorizontal: Spacing.two },
-  mobileImageActionText: { fontSize: 14, fontWeight: '700' },
-  mobileImageActions: { flexDirection: 'row', gap: Spacing.one },
+  mobileImageAction: { minHeight: 40, minWidth: 48, borderWidth: 1, borderRadius: 10, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 10 },
+  mobileImageActionText: { fontSize: 13, fontWeight: '700' },
+  mobileImageActions: { flexDirection: 'row', gap: 6 },
   mobilePageBody: { gap: Spacing.three, paddingTop: Spacing.two },
   mobileFieldGrid: { gap: Spacing.three },
   mobileField: { gap: Spacing.one },
@@ -1370,6 +1871,10 @@ const styles = StyleSheet.create({
   mobileNotice: { borderWidth: 1, borderRadius: 12, padding: Spacing.three, gap: Spacing.one },
   mobileNoticeTitle: { fontSize: 16, lineHeight: 22, fontWeight: '700' },
   mobileNoticeText: { fontSize: 14, lineHeight: 20 },
+  mobilePlotGroup: { gap: Spacing.two },
+  mobileSectionTitle: { fontSize: 16, lineHeight: 22, fontWeight: '700' },
+  mobilePreviewBlock: { borderTopWidth: StyleSheet.hairlineWidth, paddingTop: Spacing.three, gap: Spacing.two },
+  mobilePreviewText: { fontSize: 14, lineHeight: 22 },
   bookStage: {
     width: '100%',
     paddingHorizontal: 4,
@@ -1604,6 +2109,13 @@ const styles = StyleSheet.create({
     paddingVertical: Spacing.three,
     backgroundColor: 'rgba(247,242,232,0.92)',
   },
+  plotNotice: { fontSize: 13, lineHeight: 20, marginBottom: Spacing.one },
+  plotPreview: { borderTopWidth: StyleSheet.hairlineWidth, paddingTop: Spacing.two, gap: Spacing.two },
+  plotPreviewToggle: { minHeight: 48, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: Spacing.two },
+  plotPreviewTitle: { fontSize: 15, fontWeight: '800' },
+  plotPreviewText: { fontSize: 13, lineHeight: 21 },
+  plotOverrideInput: { minHeight: 88, borderWidth: 1, padding: Spacing.two, textAlignVertical: 'top' },
+  plotRelations: { gap: Spacing.two, marginTop: Spacing.three },
   portraitPageLayer: {
     position: 'absolute',
     top: 0,
@@ -1859,11 +2371,6 @@ const styles = StyleSheet.create({
     fontSize: 16,
     fontWeight: '800',
   },
-  sectionCaption: {
-    color: MUTED,
-    fontSize: 10,
-    lineHeight: 14,
-  },
   fieldGrid: {
     flexDirection: 'row',
     flexWrap: 'wrap',
@@ -1932,11 +2439,6 @@ const styles = StyleSheet.create({
     color: ACCENT,
     fontSize: 17,
     fontWeight: '800',
-  },
-  privateNoticeText: {
-    color: MUTED,
-    fontSize: 12,
-    lineHeight: 18,
   },
   pageFooter: {
     flexDirection: 'row',

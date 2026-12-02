@@ -13,8 +13,10 @@ let activePersistenceWrites: Promise<void> = Promise.resolve();
 const WEB_STORAGE_DATABASE = 'tavern-mobile-storage';
 const WEB_STORAGE_OBJECT_STORE = 'zustand-state';
 
+let webDatabasePromise: Promise<IDBDatabase> | undefined;
 function openWebStorageDatabase(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
+  if (webDatabasePromise) return webDatabasePromise;
+  webDatabasePromise = new Promise((resolve, reject) => {
     if (typeof indexedDB === 'undefined') {
       reject(new Error('IndexedDB is unavailable in this environment.'));
       return;
@@ -25,10 +27,15 @@ function openWebStorageDatabase(): Promise<IDBDatabase> {
         request.result.createObjectStore(WEB_STORAGE_OBJECT_STORE);
       }
     };
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error ?? new Error('Unable to open IndexedDB.'));
-    request.onblocked = () => reject(new Error('IndexedDB upgrade was blocked.'));
+    request.onsuccess = () => {
+      const database = request.result;
+      database.onversionchange = () => { database.close(); webDatabasePromise = undefined; };
+      resolve(database);
+    };
+    request.onerror = () => { webDatabasePromise = undefined; reject(request.error ?? new Error('Unable to open IndexedDB.')); };
+    request.onblocked = () => { webDatabasePromise = undefined; reject(new Error('IndexedDB upgrade was blocked.')); };
   });
+  return webDatabasePromise;
 }
 
 /** Large browser snapshots belong in IndexedDB; localStorage is commonly capped at 5–10 MB. */
@@ -49,9 +56,7 @@ export function createIndexedDbStateStorage(): StateStorage {
           transaction.onerror = () => reject(transaction.error ?? new Error('IndexedDB read failed.'));
           transaction.onabort = () => reject(transaction.error ?? new Error('IndexedDB read aborted.'));
         });
-      } finally {
-        database.close();
-      }
+      } finally { /* cached connection */ }
     },
     setItem: async (name, value) => {
       const database = await openWebStorageDatabase();
@@ -64,9 +69,7 @@ export function createIndexedDbStateStorage(): StateStorage {
           transaction.onerror = () => reject(transaction.error ?? new Error('IndexedDB write failed.'));
           transaction.onabort = () => reject(transaction.error ?? new Error('IndexedDB write aborted.'));
         });
-      } finally {
-        database.close();
-      }
+      } finally { /* cached connection */ }
     },
     removeItem: async (name) => {
       const database = await openWebStorageDatabase();
@@ -79,9 +82,7 @@ export function createIndexedDbStateStorage(): StateStorage {
           transaction.onerror = () => reject(transaction.error ?? new Error('IndexedDB delete failed.'));
           transaction.onabort = () => reject(transaction.error ?? new Error('IndexedDB delete aborted.'));
         });
-      } finally {
-        database.close();
-      }
+      } finally { /* cached connection */ }
     },
   };
 }

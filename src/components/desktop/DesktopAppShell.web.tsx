@@ -1,14 +1,22 @@
 import { Link, useGlobalSearchParams, usePathname, type Href } from 'expo-router';
-import { useState, type ReactNode } from 'react';
+import { useState, useSyncExternalStore, type ReactNode } from 'react';
 import { Pressable, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native';
 
+import { NovelMobileNavigation } from '@/components/novel-continue/NovelMobileNavigation';
 import { ThemedText } from '@/components/themed-text';
 import { useDesktopLayout } from '@/hooks/use-desktop-layout';
 import { useTheme } from '@/hooks/use-theme';
+import { useNovelLibraryStore } from '@/store/novel-library-store';
 import { useTavernStore } from '@/store/tavern-store';
+import { NOVEL_WORKSPACE_NAV_GROUPS, NOVEL_WORKSPACE_NAV_ITEMS, type NovelWorkspaceNavKey } from '@/constants/novel-navigation';
+import { NovelWorkspaceProvider, useNovelWorkspace } from '@/components/novel-workspace/NovelWorkspaceContext';
 
 type IconName = 'book' | 'create' | 'import' | 'settings' | 'model' | 'debug' | 'world' | 'people' | 'outline' | 'analysis' | 'route' | 'check' | 'back' | 'panel' | 'inspiration' | 'foreshadow';
 type NavItem = { label: string; href: string; icon: IconName; active: boolean };
+
+const subscribeHydration = () => () => {};
+const clientLayoutReady = () => true;
+const serverLayoutReady = () => false;
 
 function NavIcon({ name, color }: { name: IconName; color: string }) {
   const paths: Record<IconName, ReactNode> = {
@@ -36,36 +44,31 @@ export function DesktopAppShell({ children }: { children: ReactNode }) {
   const desktop = useDesktopLayout();
   const theme = useTheme();
   const pathname = usePathname();
-  const params = useGlobalSearchParams<{ novelId?: string | string[]; focus?: string | string[] }>();
+  const params = useGlobalSearchParams<{ novelId?: string | string[]; chapterId?: string | string[] }>();
   const novelId = Array.isArray(params.novelId) ? params.novelId[0] : params.novelId;
-  const focus = Array.isArray(params.focus) ? params.focus[0] : params.focus;
-  const novel = useTavernStore((state) => state.novels.find((item) => item.id === novelId));
-  const { width } = useWindowDimensions();
+  const novel = useNovelLibraryStore((state) => state.entries.find((item) => item.id === novelId));
+  const workspaceNovel = useTavernStore((state) => state.novels.find((item) => item.id === novelId));
+  const viewport = useWindowDimensions();
+  // Match the static export's compact shell for the hydration render, then
+  // apply the actual viewport without resetting the user's sidebar preference.
+  const layoutReady = useSyncExternalStore(subscribeHydration, clientLayoutReady, serverLayoutReady);
+  const width = layoutReady ? viewport.width : 0;
   const [sidebarCollapsed, setCollapsed] = useState<boolean | null>(null);
   const collapsed = sidebarCollapsed ?? width < 1000;
-  const inOutline = pathname.startsWith('/novel/world-outline/');
+  const narrowWorkspace = layoutReady && width < 700 && Boolean(novel);
+  const knowledgeCompact = width < 700 && pathname.startsWith('/novel/knowledge/lore/');
   const [hoveredItem, setHoveredItem] = useState<string | null>(null);
-  const inWorkbench = pathname.startsWith('/novel/workbench/');
   const globalItems: NavItem[] = [
-    { label: '我的作品', href: '/(tabs)/novels', icon: 'book', active: pathname === '/novels' || pathname === '/' },
-    { label: '创建作品', href: '/novel/create', icon: 'create', active: pathname === '/novel/create' || pathname === '/novel/continue' },
+    { label: '书架', href: '/(tabs)/novels', icon: 'book', active: pathname === '/novels' || pathname === '/' },
   ];
   const settingsItems: NavItem[] = [
-    { label: '系统设置', href: '/(tabs)/settings', icon: 'model', active: pathname === '/settings' || pathname === '/explore' },
-    { label: '小说配置', href: '/(tabs)/novel-settings', icon: 'settings', active: pathname === '/novel-settings' },
-    { label: '调试工具', href: '/(tabs)/debug', icon: 'debug', active: pathname === '/debug' },
+    { label: '调试', href: '/(tabs)/debug', icon: 'debug', active: pathname === '/debug' },
+    { label: '设置', href: '/(tabs)/settings', icon: 'model', active: pathname === '/settings' },
   ];
-  const projectItems: NavItem[] = novel ? [
-    { label: '章节创作', href: `/novel/chapters/${novel.id}`, icon: 'book', active: pathname.startsWith('/novel/chapters/') || pathname === `/novel/${novel.id}` || (inWorkbench && (!focus || focus === 'chapters' || focus === 'tools')) },
-    { label: '故事大纲', href: `/novel/world-outline/${novel.id}`, icon: 'outline', active: pathname.startsWith('/novel/world-outline/') || pathname.startsWith('/novel/world/') },
-    { label: '人物', href: `/novel/knowledge/characters/${novel.id}`, icon: 'people', active: pathname.startsWith('/novel/knowledge/characters/') },
-    { label: '知识库', href: `/novel/knowledge/lore/${novel.id}`, icon: 'world', active: pathname.startsWith('/novel/knowledge/lore/') || pathname === `/novel/knowledge/${novel.id}` },
-    { label: '伏笔管理', href: `/novel/foreshadows/${novel.id}`, icon: 'foreshadow', active: pathname.startsWith('/novel/foreshadows/') },
-    { label: '灵感对话', href: `/novel/inspiration/${novel.id}`, icon: 'inspiration', active: pathname.startsWith('/novel/inspiration/') },
-    { label: '剧情资料', href: `/novel/workbench/${novel.id}?focus=knowledge`, icon: 'world', active: inWorkbench && focus === 'knowledge' },
-    { label: '上下文管理', href: `/novel/workbench/${novel.id}?focus=context`, icon: 'panel', active: inWorkbench && focus === 'context' },
-    { label: '作品设定', href: `/novel/edit/${novel.id}`, icon: 'settings', active: pathname.startsWith('/novel/edit/') },
-  ] : [];
+  const projectIcons: Record<NovelWorkspaceNavKey, IconName> = { chapters: 'book', outline: 'outline', characters: 'people', knowledge: 'world', foreshadows: 'foreshadow', import: 'import', settings: 'settings' };
+  const projectItems: NavItem[] = novel ? NOVEL_WORKSPACE_NAV_ITEMS.map(item => ({
+    label: item.label, href: item.path + novel.id, icon: projectIcons[item.key], active: pathname.startsWith(item.path + novel.id),
+  })) : [];
   const current = [...globalItems, ...settingsItems, ...projectItems].find((item) => item.active)?.label ?? '创作工作区';
 
   function navigationItem(item: NavItem) {
@@ -86,20 +89,24 @@ export function DesktopAppShell({ children }: { children: ReactNode }) {
   }
 
   return (
+    <NovelWorkspaceProvider key={novelId ?? 'global'} novel={workspaceNovel} desktop={desktop}>
     <View style={[styles.shell, { backgroundColor: theme.background }]}>
-      {desktop && (
+      {desktop && !knowledgeCompact && !narrowWorkspace && (
         <View role="navigation" accessibilityLabel="桌面导航" style={[styles.sidebar, { width: collapsed ? 80 : 224, backgroundColor: theme.surface, borderRightColor: theme.outlineVariant }]}>
           <Link href="/(tabs)/novels" asChild>
-            <Pressable accessibilityLabel="酒馆 · 返回我的作品" style={styles.brand}>
+            <Pressable accessibilityLabel="酒馆 · 返回书架" style={styles.brand}>
               <View style={[styles.brandMark, { backgroundColor: theme.primary }]}><ThemedText style={{ color: theme.onPrimary, fontSize: 22 }}>酒</ThemedText></View>
               {!collapsed && <View><ThemedText type="smallBold" style={{ fontSize: 18 }}>酒馆</ThemedText><ThemedText style={{ fontSize: 11, color: theme.textSecondary }}>小说创作空间</ThemedText></View>}
             </Pressable>
           </Link>
           <ScrollView contentContainerStyle={styles.navigation} showsVerticalScrollIndicator={false}>
             {novel ? <>
-              {navigationItem({ label: '返回作品库', href: '/(tabs)/novels', icon: 'back', active: false })}
+              {navigationItem({ label: '返回书架', href: '/(tabs)/novels', icon: 'back', active: false })}
               {!collapsed && <View style={[styles.projectHeading, { borderTopColor: theme.outlineVariant }]}><ThemedText type="code" themeColor="textSecondary">当前作品</ThemedText><ThemedText type="smallBold" numberOfLines={2}>{novel.name}</ThemedText></View>}
-              {projectItems.map(navigationItem)}
+              {NOVEL_WORKSPACE_NAV_GROUPS.map(group => <View key={group.label}>
+                {!collapsed && <ThemedText type="code" themeColor="textSecondary" style={styles.sectionLabel}>{group.label}</ThemedText>}
+                {group.items.map(entry => navigationItem(projectItems.find(item => item.label === entry.label)!))}
+              </View>)}
             </> : <>
               {!collapsed && <ThemedText type="code" themeColor="textSecondary" style={styles.sectionLabel}>创作空间</ThemedText>}
               {globalItems.map(navigationItem)}
@@ -115,14 +122,22 @@ export function DesktopAppShell({ children }: { children: ReactNode }) {
         </View>
       )}
       <View key="workspace" style={styles.workspace}>
-        {desktop && !inOutline && <View style={[styles.topbar, { backgroundColor: theme.surfaceElevated, borderBottomColor: theme.outlineVariant }]}>
+        {narrowWorkspace && novel ? <NovelMobileNavigation novelId={novel.id} title={current} backToChapters={Boolean(params.chapterId)} /> : desktop && <View style={[styles.topbar, { backgroundColor: theme.surfaceElevated, borderBottomColor: theme.outlineVariant }]}>
           <ThemedText type="small" themeColor="textSecondary" numberOfLines={1} style={styles.breadcrumb}>{novel ? `${novel.name}  /  ${current}` : `创作空间  /  ${current}`}</ThemedText>
-          {width >= 1000 && <ThemedText type="code" themeColor="textSecondary">TAVERN · WRITING STUDIO</ThemedText>}
+          {novel && <WorkspaceInspirationButton compact={width < 1000} />}
         </View>}
         <View key="screens" style={styles.screens}>{children}</View>
       </View>
     </View>
+    </NovelWorkspaceProvider>
   );
+}
+
+function WorkspaceInspirationButton({ compact = false }: { compact?: boolean }) {
+  const { openInspiration } = useNovelWorkspace();
+  return <Pressable accessibilityRole="button" accessibilityLabel="打开灵感对话" onPress={openInspiration} style={styles.inspirationButton}>
+    <ThemedText type="smallBold" themeColor="primary">💡{compact ? '' : ' 灵感对话'}</ThemedText>
+  </Pressable>;
 }
 
 const styles = StyleSheet.create({
@@ -143,4 +158,5 @@ const styles = StyleSheet.create({
   breadcrumb: { flex: 1 },
   screens: { flex: 1, minWidth: 0, minHeight: 0 },
   pressed: { opacity: 0.7 },
+  inspirationButton: { minHeight: 44, paddingHorizontal: 12, justifyContent: 'center' },
 });

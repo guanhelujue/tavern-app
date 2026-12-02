@@ -1,21 +1,23 @@
-/// <reference types="node" />
+import { IDBFactory } from 'fake-indexeddb';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { Novel } from '@/types/tavern';
+import type { SceneInspirationChatMessage } from '@/features/scene-inspiration/domain';
 
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+const novel = (id: string) => ({ id, name: id, cast: [], chapters: [] } as unknown as Novel);
 
-function read(relativePath: string) {
-  return readFileSync(fileURLToPath(new URL(relativePath, import.meta.url)), 'utf8');
-}
-
-const storeSource = read('./tavern-store.ts');
-const modalSource = read('../components/NovelSceneInspirationModal.tsx');
+beforeEach(() => {
+  vi.resetModules();
+  vi.stubGlobal('indexedDB', new IDBFactory());
+});
 
 describe('novel inspiration chat persistence', () => {
-  it('stores per-novel inspiration messages in the persisted Zustand snapshot', () => {
-    expect(storeSource).toContain('novelInspirationChats: Record<string, SceneInspirationChatMessage[]>');
-    expect(storeSource).toContain('novelInspirationChats: state.novelInspirationChats');
-    expect(modalSource).toContain('state.novelInspirationChats[novel.id]');
-    expect(modalSource).not.toContain("useState<SceneInspirationChatMessage[]>([])");
+  it('stores, reloads, and deletes per-novel inspiration messages as an entity', async () => {
+    const repo = await import('@/services/web-novel-repository');
+    const message: SceneInspirationChatMessage = { id: 'm1', role: 'user', content: '雾港的雨夜' };
+    await repo.commitWorkspacePatch({}, { novels: [novel('book')], novelInspirationChats: { book: [message] } });
+    expect((await repo.loadWorkspace()).novelInspirationChats.book).toEqual([message]);
+    const before = await repo.loadWorkspace();
+    await repo.commitWorkspacePatch(before, { ...before, novelInspirationChats: {} });
+    expect((await repo.loadWorkspace()).novelInspirationChats).toEqual({});
   });
 });

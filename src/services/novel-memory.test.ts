@@ -95,4 +95,18 @@ describe('unified novel memory response', () => {
 
     expect(completion).toHaveBeenCalledTimes(2);
   });
+
+  it('does not start the JSON repair after cancellation', async () => {
+    const controller = new AbortController();
+    const completion = vi.mocked(requestPlainCompletion).mockImplementationOnce(async () => {
+      controller.abort();
+      return '{"shortTermMemory":"主角出门","summary":{';
+    });
+    await expect(refreshNovelMemoryAndSummaryAfterTurn({
+      apiSettings: { temperature: 0.5, maxTokens: 1024 } as ApiSettings,
+      novel: {} as Novel, userContent: '出门', assistantContent: '主角离开家。',
+      longTermMemory: '', midTermMemories: [], shortTermMemories: [], agentSummary: '', signal: controller.signal,
+    })).rejects.toMatchObject({ name: 'AbortError' });
+    expect(completion).toHaveBeenCalledTimes(1);
+  });
 });

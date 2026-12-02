@@ -35,8 +35,10 @@ import { assertChapterLength } from '@/utils/novel-chapter-length';
 export type RewriteContextInput = {
   novelName: string;
   novelSystemPrompt?: string;
+  writingDirectives?: string;
   chapterIndex?: number;
   characterContext?: string;
+  retrievalQuery?: string;
   analysis: NovelStoryAnalysis | null;
   /** Active SQLite projection generation; preferred over stale analysis rows. */
   storyFacts?: NovelStoryFactProjection[];
@@ -48,8 +50,10 @@ export type RewriteContextInput = {
   forecast: NovelForecast | null;
   /** 上一章（章末状态）。 */
   lastChapter: NovelChapter | null;
-  /** 近 N 章正文片段（可压缩层）。 */
+  /** 已选定的场景原文，按章节顺序排列。 */
   recentChapters: NovelChapter[];
+  /** 当前未定稿章节的正文。存在时优先以它作为章内连续性来源。 */
+  currentDraftContent?: string;
   /** 用户指导输入。 */
   userGuide: {
     endingPreference: string;
@@ -59,9 +63,25 @@ export type RewriteContextInput = {
   };
   /** 目标字数。 */
   targetWords: number;
+  /** 作者是否要求本轮向章末收束。通用规划调用可省略。 */
+  finishChapter?: boolean;
+  /** 已由作者维护的伏笔关键词，分析层不再重复注入同名条目。 */
+  authoredHookKeywords?: string[];
+  /** 已由上层按本轮要求选出的跨章事件原文证据。当前仅负责注入，不负责检索或生成。 */
+  eventEvidence?: readonly NovelEventEvidence[];
   /** Character budget for supplemental context; never truncates the novel's main prompt. */
   maxContextChars?: number;
   apiSettings?: Pick<ApiSettings, 'contextWindowTokens' | 'maxTokens'>;
+};
+
+/** The caller resolves this passage against the active canon before sending it. */
+export type NovelEventEvidence = {
+  eventId: string;
+  label?: string;
+  sourceChapterIndex: number;
+  sourceChapterId: string;
+  sourceRevisionId?: string;
+  excerpt: string;
 };
 
 /** 组装章节写作上下文：小说主提示词 + 连贯性参考资料。 */
@@ -70,8 +90,35 @@ export function buildRewriteContext(input: RewriteContextInput): {
   userPrompt: string;
   contextPack: NovelContextPack;
 } {
-  const { analysis } = input;
-  const activeFacts = (input.storyFacts ?? []).filter((fact) => !fact.stale);
+  const continuingDraft = Boolean(input.currentDraftContent?.trim());
+  const analysis = continuingDraft ? null : input.analysis;
+  const targetChapter = input.chapterIndex;
+  const retrievalQuery = [
+    input.retrievalQuery,
+    input.mission?.goal,
+    input.lastChapter?.content.slice(-4000),
+    input.userGuide.mustKeep,
+    input.userGuide.mustAvoid,
+  ].filter(Boolean).join('\n').toLocaleLowerCase();
+  const requestedTerms = (input.retrievalQuery ?? '').toLocaleLowerCase().split(/[^\p{L}\p{N}]+/u).filter((term) => term.length >= 2);
+  const relevant = (parts: string[]) =>
+    parts.some((part) => {
+      const value = part.trim().toLocaleLowerCase();
+      if (!value) return false;
+      if (retrievalQuery.includes(value) || requestedTerms.some((term) => value.includes(term))) return true;
+      return (value.match(/[\u3400-\u9fff]+|[\p{L}\p{N}_-]{2,}/gu) ?? []).some((fragment) => {
+        if (fragment.length >= 2 && retrievalQuery.includes(fragment)) return true;
+        for (let i = 0; i + 3 <= fragment.length && /[\u3400-\u9fff]/u.test(fragment[i]); i++) {
+          if (retrievalQuery.includes(fragment.slice(i, i + 3))) return true;
+        }
+        return false;
+      });
+    });
+  const beforeTarget = (chapter: number | undefined | null) =>
+    targetChapter === undefined || (typeof chapter === 'number' && chapter < targetChapter);
+  const authoredHooks = new Set((input.authoredHookKeywords ?? []).map((item) => item.trim().toLocaleLowerCase()).filter(Boolean));
+  const isAuthoredHook = (keyword: string) => authoredHooks.has(keyword.trim().toLocaleLowerCase());
+  const activeFacts = (continuingDraft ? [] : input.storyFacts ?? []).filter((fact) => !fact.stale);
   const decode = (fact: NovelStoryFactProjection) => {
     try {
       const value: unknown = JSON.parse(fact.contentJson);
@@ -83,6 +130,8 @@ export function buildRewriteContext(input: RewriteContextInput): {
   const projected = (pattern: RegExp) => activeFacts.filter((fact) => pattern.test(fact.factType));
   const projectedCharacters = projected(/^character(?:-state)?$/).map((fact) => {
     const value = decode(fact);
+    const atChapter = typeof value.atChapter === 'number' ? value.atChapter : undefined;
+    if (!beforeTarget(atChapter)) return null;
     return {
       id: String(value.characterId ?? value.id ?? fact.subjectId ?? fact.id),
       name: String(value.name ?? value.characterId ?? fact.subjectId ?? fact.id),
@@ -93,9 +142,16 @@ export function buildRewriteContext(input: RewriteContextInput): {
       stale: fact.stale,
       sourceEventIds: [fact.sourceEventId],
     };
-  });
+  }).filter((item): item is NonNullable<typeof item> => item !== null && relevant([item.id, item.name, item.profile]));
   const projectedWorldFacts = projected(/^world-fact$/).map((fact) => {
     const value = decode(fact);
+    const sourceChapter = typeof value.sourceChapter === 'number'
+      ? value.sourceChapter
+      : typeof value.validFromChapter === 'number' ? value.validFromChapter : undefined;
+    const validUntilChapter = typeof value.validUntilChapter === 'number' ? value.validUntilChapter : undefined;
+    if (!beforeTarget(sourceChapter)) return null;
+    if (targetChapter !== undefined && typeof value.validFromChapter === 'number' && targetChapter < value.validFromChapter) return null;
+    if (targetChapter !== undefined && validUntilChapter !== undefined && targetChapter > validUntilChapter) return null;
     return {
       id: fact.id,
       subject: String(value.subject ?? fact.subjectId ?? fact.id),
@@ -105,9 +161,11 @@ export function buildRewriteContext(input: RewriteContextInput): {
       stale: fact.stale,
       sourceEventIds: [fact.sourceEventId],
     };
-  });
+  }).filter((item): item is NonNullable<typeof item> => item !== null && relevant([item.id, item.subject, item.content]));
   const projectedHooks = projected(/^hook$/).map((fact) => {
     const value = decode(fact);
+    const startChapter = typeof value.startChapter === 'number' ? value.startChapter : undefined;
+    if (!beforeTarget(startChapter) || (typeof value.lastAdvancedChapter === 'number' && !beforeTarget(value.lastAdvancedChapter))) return null;
     return {
       id: String(value.id ?? fact.subjectId ?? fact.id),
       keyword: String(value.keyword ?? fact.subjectId ?? ''),
@@ -117,38 +175,38 @@ export function buildRewriteContext(input: RewriteContextInput): {
       stale: fact.stale,
       sourceEventIds: [fact.sourceEventId],
     };
-  });
+  }).filter((item): item is NonNullable<typeof item> => item !== null && !isAuthoredHook(item.keyword) && relevant([item.id, item.keyword, item.description]));
   const usableAnalysis = analysis
     ? {
-        characters: analysis.characterStates.filter((item) => !item.stale),
-        worldFacts: analysis.worldFacts.filter((item) => !item.stale),
-        hooks: analysis.hooks.filter((item) => !item.stale),
+        characters: analysis.characterStates.filter((item) => !item.stale && beforeTarget(item.atChapter) && relevant([item.characterId, item.currentState, item.goal, item.motive])),
+        worldFacts: analysis.worldFacts.filter((item) => !item.stale && beforeTarget(item.sourceChapter) && (targetChapter === undefined || ((item.validFromChapter ?? 0) <= targetChapter && targetChapter <= (item.validUntilChapter ?? Infinity))) && relevant([item.subject, item.content])),
+        hooks: analysis.hooks.filter((item) => !item.stale && beforeTarget(item.startChapter) && beforeTarget(item.lastAdvancedChapter ?? item.startChapter) && !isAuthoredHook(item.keyword) && relevant([item.keyword, item.description])),
       }
     : null;
   const contextPack = buildNovelContextPack(
     input.apiSettings ?? { contextWindowTokens: Math.max(4096, Math.ceil((input.maxContextChars ?? 6000) / 2) + 2048), maxTokens: 2048 },
     {
-      currentChapterGoal: input.mission?.goal || '',
-      currentScene: input.lastChapter?.content.slice(-1200) ?? '',
-      recentChapterSummaries: analysis?.chapterSummaries.map((row) => ({
+      currentChapterGoal: continuingDraft ? '' : input.mission?.goal || '',
+      currentScene: continuingDraft ? '' : (input.currentDraftContent || input.lastChapter?.content || '').slice(-1200),
+      recentChapterSummaries: continuingDraft ? [] : analysis?.chapterSummaries.filter((row) => !row.stale && row.chapter < (input.chapterIndex ?? ((input.lastChapter?.index ?? 0) + 1)) && !input.recentChapters.some((chapter) => chapter.index === row.chapter) && relevant([row.title, row.events, row.stateChanges])).slice(-4).map((row) => ({
         chapter: row.chapter, title: row.title, summary: `${row.events}；${row.stateChanges}`,
         stateVersion: analysis.stateVersion,
       })),
-      activeCharacters: projectedCharacters.length ? projectedCharacters : usableAnalysis?.characters.map((state) => ({
+      activeCharacters: continuingDraft ? [] : projectedCharacters.length ? projectedCharacters : usableAnalysis?.characters.map((state) => ({
         id: state.characterId,
-        name: analysis?.characters.find((item) => item.id === state.characterId)?.name ?? state.characterId,
+        name: analysis?.characters?.find((item) => item.id === state.characterId)?.name ?? state.characterId,
         currentState: `${state.currentState}；目标：${state.goal}；动机：${state.motive}`,
         stateVersion: analysis?.stateVersion,
       })),
-      lockedWorldFacts: projectedWorldFacts.length ? projectedWorldFacts : usableAnalysis?.worldFacts.map((fact) => ({
+      lockedWorldFacts: continuingDraft ? [] : projectedWorldFacts.length ? projectedWorldFacts : usableAnalysis?.worldFacts.map((fact) => ({
         id: fact.id, subject: fact.subject, content: fact.content,
         locked: fact.canon, stale: fact.stale, stateVersion: analysis?.stateVersion,
       })),
-      relevantRelations: analysis?.relationships.map((relation) => ({
+      relevantRelations: continuingDraft ? [] : analysis?.relationships.filter((relation) => !relation.stale && beforeTarget(relation.atChapter) && relevant([relation.fromCharacter, relation.toCharacter, relation.relation, relation.description])).map((relation) => ({
         id: relation.id, fromCharacter: relation.fromCharacter, toCharacter: relation.toCharacter,
         relation: relation.relation, description: relation.description, stateVersion: analysis.stateVersion,
       })),
-      unresolvedHooks: projectedHooks.length ? projectedHooks : usableAnalysis?.hooks.map((hook) => ({
+      unresolvedHooks: continuingDraft ? [] : projectedHooks.length ? projectedHooks : usableAnalysis?.hooks.map((hook) => ({
         id: hook.id, keyword: hook.keyword, description: hook.description,
         status: hook.status, stateVersion: analysis?.stateVersion,
       })),
@@ -156,93 +214,57 @@ export function buildRewriteContext(input: RewriteContextInput): {
         `视角：${analysis.styleProfile.pointOfView}；节奏：${analysis.styleProfile.pacing}；语言：${analysis.styleProfile.languageFeatures}`,
       ] : [],
       retrievalQuery: [
+        input.retrievalQuery,
         input.mission?.goal,
-        input.lastChapter?.content.slice(-1200),
-        input.plan?.routeId,
-        input.userGuide.mustKeep,
-        input.userGuide.mustAvoid,
+        (input.currentDraftContent || input.lastChapter?.content)?.slice(-1200),
+        continuingDraft ? '' : input.plan?.routeId,
+        continuingDraft ? '' : input.userGuide.mustKeep,
+        continuingDraft ? '' : input.userGuide.mustAvoid,
       ].filter(Boolean).join('\n'),
     },
   );
 
   // ── 不可压缩层：正史与世界规则 ──────────────────────────────────────────
   const protectedParts: string[] = [];
-  if (input.mission) {
+  if (!continuingDraft && input.mission) {
     protectedParts.push(
       `【本章任务卡】\n目标：${input.mission.goal}\n必须出场：${input.mission.mustAppearCharacterIds.join('、') || '无'}\n` +
       `必须推进剧情线：${input.mission.mustAdvanceThreadIds.join('、') || '无'}\n必须推进伏笔：${input.mission.mustAdvanceHookIds.join('、') || '无'}`,
     );
   }
-  if (input.characterRedLines?.length) {
+  if (!continuingDraft && input.characterRedLines?.length) {
     protectedParts.push(`【人物红线卡】\n${input.characterRedLines.map((card) =>
       `- ${card.name}(${card.characterId})：不可变[${card.immutable.join('；') || '无'}]；当前[${card.currentState || '未知'}]；知道[${card.knows.join('、')}]；不知道[${card.unknown.join('、')}]`,
     ).join('\n')}`);
   }
-  if (input.hookTasks?.length) {
+  if (!continuingDraft && input.hookTasks?.length) {
     protectedParts.push(`【伏笔任务卡】\n${input.hookTasks.map((task) =>
       `- ${task.keyword}(${task.hookId})：${task.instruction}；逾期 ${task.overdueBy} 章；依赖[${task.dependsOn.join('、') || '无'}]；预期[${task.expectedPayoff || '未指定'}]`,
     ).join('\n')}`);
   }
-  {
-    const canonFacts = contextPack.lockedWorldFacts.slice(0, 20);
-    if (canonFacts.length > 0) {
-      protectedParts.push(
-        `【正史与世界规则（不可违反）】\n${canonFacts
-          .map((fact) => `- ${fact.text.slice(0, 200)}`)
-          .join('\n')}`,
-      );
-    }
-
-    const states = contextPack.activeCharacters.slice(0, 12);
-    if (states.length > 0) {
-      protectedParts.push(
-        `【人物当前状态与信息边界】\n${states
-          .map((state) => `- ${state.text.slice(0, 240)}`)
-          .join('\n')}`,
-      );
-    }
-
-    const openHooks = contextPack.unresolvedHooks.slice(0, 12);
-    if (openHooks.length > 0) {
-      protectedParts.push(
-        `【未回收伏笔】\n${openHooks
-          .map((hook) => `- ${hook.text.slice(0, 220)}`)
-          .join('\n')}`,
-      );
-    }
+  const chapterIndex = targetChapter ?? ((input.lastChapter?.index ?? 0) + 1);
+  const eventEvidence = (input.eventEvidence ?? [])
+    .filter((item) => item.excerpt.trim() && Number.isInteger(item.sourceChapterIndex)
+      && item.sourceChapterIndex > 0 && item.sourceChapterIndex < chapterIndex)
+    .map((item) => `第${item.sourceChapterIndex}章${item.label ? ` · ${item.label}` : ''}\n${item.excerpt.trim()}`);
+  if (eventEvidence.length) {
+    protectedParts.push(`【已选事件原文证据】\n以下片段只用于核对已经发生的往事，不代表本轮必须回忆；不得把片段外的细节补写成事实。\n${eventEvidence.join('\n\n')}`);
   }
-
   // ── 不可压缩层：用户要求 + 选中路线 ─────────────────────────────────────
-  const guideLines = [
-    `结局倾向：${input.userGuide.endingPreference || '（未指定）'}`,
-    `预计篇幅：${input.userGuide.targetLength || '（未指定）'}`,
-    `必须保留：${input.userGuide.mustKeep || '（无）'}`,
-    `禁止发生：${input.userGuide.mustAvoid || '（无）'}`,
-  ].join('\n');
-  protectedParts.push(`【用户要求】\n${guideLines}`);
+  const guideLines = continuingDraft ? [] : [
+    input.userGuide.endingPreference ? `结局倾向：${input.userGuide.endingPreference}` : '',
+    input.userGuide.targetLength ? `篇幅参考：${input.userGuide.targetLength}` : '',
+    input.userGuide.mustKeep ? `必须保留：${input.userGuide.mustKeep}` : '',
+    input.userGuide.mustAvoid ? `禁止发生：${input.userGuide.mustAvoid}` : '',
+  ].filter(Boolean);
+  if (guideLines.length) protectedParts.push(`【用户要求】\n${guideLines.join('\n')}`);
 
-  const routePlan = input.plan;
-  const routeForecast = input.forecast;
-  const route =
-    routePlan && routeForecast
-      ? routeForecast.routes.find((item) => item.routeId === routePlan.routeId)
-      : undefined;
-  if (route) {
-    const routeParts: string[] = [
-      `路线：${route.title}`,
-      `核心前提：${route.premise}`,
-      `关键决定：${route.characterDecisions.map((item) => `${item.character}：${item.decision}`).join('；')}`,
-      `推进/回收伏笔：${route.hookAdvance.join('、')}`,
-      `未来节拍：${route.beats.map((beat) => `第${beat.chapter}拍 ${beat.summary}`).join('；')}`,
-    ];
-    if (route.endingNote) {
-      routeParts.push(`结局收束：${route.endingNote}`);
-    }
-    protectedParts.push(`【选中的剧情路线（待写计划）】\n${routeParts.join('\n')}`);
-  }
+  // Forecast routes are planning aids. They are intentionally omitted from a
+  // normal writing turn unless the caller has already converted them into a
+  // concrete chapter instruction.
 
   // ── 不可压缩层：上一章结尾 ──────────────────────────────────────────────
-  if (input.lastChapter) {
+  if (!continuingDraft && input.lastChapter && input.recentChapters.every((chapter) => chapter.id !== input.lastChapter?.id)) {
     protectedParts.push(
       `【上一章结尾】第${input.lastChapter.index}章 ${input.lastChapter.title}\n${input.lastChapter.content.slice(-1200)}`,
     );
@@ -251,33 +273,8 @@ export function buildRewriteContext(input: RewriteContextInput): {
   // ── 可压缩层：历史摘要 + 剧情线 + 相关事件 ──────────────────────────────
   const compressibleParts: string[] = [];
   if (analysis) {
-    const summaries = analysis.chapterSummaries
-      .filter((row) => row.chapter < (input.lastChapter?.index ?? 0))
-      .slice(-5);
-    if (summaries.length > 0) {
-      compressibleParts.push(
-        `【历史章节摘要】\n${summaries
-          .map(
-            (row) =>
-              `第${row.chapter}章 ${row.title}：${row.events.slice(0, 120)}；章末：${row.stateChanges.slice(0, 80)}`,
-          )
-          .join('\n')}`,
-      );
-    }
-    if (analysis.plotThreads.length > 0) {
-      compressibleParts.push(
-        `【剧情线】\n${analysis.plotThreads
-          .map((thread) => `- ${thread.title}（${thread.kind}）：${thread.description.slice(0, 100)}｜当前：${thread.progress.slice(0, 80)}`)
-          .join('\n')}`,
-      );
-    }
-    const timeline = analysis.timeline.slice(-6);
-    if (timeline.length > 0) {
-      compressibleParts.push(
-        `【近期事件】\n${timeline
-          .map((event) => `第${event.chapter}章 ${event.subject}：${event.event.slice(0, 100)}`)
-          .join('\n')}`,
-      );
+    if (contextPack.recentChapterSummaries.length) {
+      compressibleParts.push(`【较早剧情摘要】\n${contextPack.recentChapterSummaries.map((item) => `- ${item.text}`).join('\n')}`);
     }
     const style = analysis.styleProfile;
     if (style.pointOfView || style.sentenceLength) {
@@ -287,14 +284,12 @@ export function buildRewriteContext(input: RewriteContextInput): {
     }
   }
 
-  // ── 可压缩层：近 N 章正文片段 ───────────────────────────────────────────
-  // The caller selects the lookback window; zero means all finalized chapters.
-  // The combined prompt below is still bounded by maxContextChars.
-  const window = input.recentChapters;
+  // 上层已按场景和可用输入预算选好原文，保持原有顺序。
+  const window = continuingDraft ? [] : input.recentChapters;
   if (window.length > 0) {
     compressibleParts.push(
-      `【近期正文片段】\n${window
-        .map((chapter) => `第${chapter.index}章 ${chapter.title}\n${chapter.content.slice(-2200)}`)
+        `【近期正文】\n${window
+        .map((chapter) => `第${chapter.index}章 ${chapter.title}\n${chapter.content}`)
         .join('\n\n')}`,
     );
   }
@@ -305,40 +300,37 @@ export function buildRewriteContext(input: RewriteContextInput): {
     ...compressibleParts,
   ];
 
-  const packSections = [
+  const currentPackSections = continuingDraft ? [] : [
     ...contextPack.currentChapterGoal,
-    ...contextPack.currentScene,
-    ...contextPack.recentChapterSummaries,
-    ...contextPack.activeCharacters,
+    ...(input.characterContext ? [] : contextPack.currentScene),
+    ...(input.characterContext ? [] : contextPack.activeCharacters),
     ...contextPack.lockedWorldFacts,
-    ...contextPack.relevantRelations,
+    ...(input.characterContext ? [] : contextPack.relevantRelations),
     ...contextPack.unresolvedHooks,
   ];
-  if (packSections.length) {
-    systemParts.unshift(`【统一 Context Pack】\n${packSections.map((item) => `- ${item.text}`).join('\n')}`);
+  if (currentPackSections.length) {
+    systemParts.unshift(`【当前剧情 Context Pack】\n${currentPackSections.map((item) => `- ${item.text}`).join('\n')}`);
   }
 
-  const chapterIndex = input.chapterIndex ?? ((input.lastChapter?.index ?? 0) + 1);
   const userPrompt = [
-    `请为《${input.novelName}》创作第${chapterIndex}章正文，遵循小说主提示词和作者本章要求。`,
-    chapterIndex === 1
-      ? '这是小说开篇，请建立本章场景与人物处境，不要虚构不存在的前章剧情。'
-      : '承接已发生的剧情，保持事实、人物认知和伏笔的连续性，落实本章目标。',
-    '叙事视角、文风和输出格式以小说主提示词及作者本章要求为准。',
-    ...(input.targetWords > 0 ? [`本次目标约 ${input.targetWords} 字；作者有明确篇幅要求时遵循作者要求。`] : []),
-  ].join('\n');
+    `写《${input.novelName}》第${chapterIndex}章正文。`,
+    chapterIndex === 1 && !continuingDraft
+      ? '从开篇场景写起。'
+      : '',
+    input.targetWords > 0 ? `本轮新增正文约 ${input.targetWords} 字。` : '',
+    input.finishChapter
+      ? '本轮写到章末。按正文进展落实章纲的收束条件，保留必要的场景过程。'
+      : '本轮只展开眼下的场景，在自然交接处停笔，把尚未发生的章纲内容留给后续轮次。',
+  ].filter(Boolean).join('\n');
 
-  const maxContextChars = Math.max(1000, input.maxContextChars ?? 6000);
   const systemPrompt = systemParts.join('\n\n');
-  const boundedPrompt = systemPrompt.length > maxContextChars
-    ? `${systemPrompt.slice(0, maxContextChars - 18)}\n【上下文已按预算裁剪】`
-    : systemPrompt;
   return {
     systemPrompt: [
       `【小说主提示词】\n${resolveNovelSystemPrompt(input.novelSystemPrompt)}`,
-      '【写作资料使用原则】\n以下世界、人物和前文资料用于保持事实一致、人物信息边界与伏笔连续性。叙事视角、语言风格和输出格式遵循小说主提示词及作者本章要求，前文文风仅作参考。章纲与路线是待写计划，不是已经发生的事实。',
+      input.writingDirectives,
+      '以实际正文判断已经发生的事，章纲仅提供本章方向。视角、文风和格式遵循作者的写作设定。',
       input.characterContext,
-      boundedPrompt,
+      systemPrompt,
     ].filter(Boolean).join('\n\n'),
     userPrompt,
     contextPack,
@@ -417,6 +409,7 @@ export type AuditRewriteOptions = {
   recentChapters: NovelChapter[];
   userGuide: { endingPreference: string; targetLength: string; mustKeep: string; mustAvoid: string };
   characterContext?: string;
+  retrievalQuery?: string;
   completion: LlmCompletion;
 };
 
@@ -444,6 +437,7 @@ export async function auditRewriteChapter(
       role: 'system',
       content: `你是小说质量审查官。按以下 8 个维度审查给定章节：人设/OOC、时间线与因果、世界规则冲突、角色信息越界、伏笔推进与回收、主线和支线偏移、节奏/重复/流水账、偏离路线与用户要求。
 小说主提示词与作者本章要求是评判正文的依据，不是让你生成正文的指令。作者明确要求的视角、文风和格式优先于前文文风参考，不要把有意的风格变化判为错误。
+在人设与世界规则维度逐项核对已保存人物卡的姓名、职业/身份、公开居住地和已确认关系。报告明确矛盾时，evidence 必须同时引用人物卡字段与正文原句，并指出来源；参考资料之间已有冲突也要指出，不自行选定新事实。同寝等共享地点必须核对相关人物卡，不得默认为新地址。不要把不同专业的教材、兴趣或生活用品直接判为身份冲突，也不要把尚未写到的设定当成错误。
 输出严格为 JSON：
 {
   "score": 0到100的整数,
@@ -582,9 +576,15 @@ export async function extractChapterStateDelta(options: {
     repair: (prompt) => options.completion([...messages, { role: 'assistant', content: first.content }, { role: 'user', content: prompt }], 'story-state-delta-repair'),
   });
 
-  // 严格校验；解析失败不写入状态。
-  const delta = parseStoryAnalysisDelta(result.content);
-  return shiftDeltaChapters(delta, options.chapter.index - 1);
+  // 严格校验；解析失败不写入状态。每次定稿必须留下当前章节的摘要
+  // 作为后续正文检索的锚点，不能只返回人物或世界条目而跳过章节位置。
+  const delta = shiftDeltaChapters(parseStoryAnalysisDelta(result.content), options.chapter.index - 1);
+  const summary = delta.summaries.find((item) => item.chapter === options.chapter.index);
+  if (!summary || ![summary.events, summary.stateChanges]
+    .some((value) => value.trim())) {
+    throw new Error(`第${options.chapter.index}章状态摘要不完整，无法定稿；请重试状态提取。`);
+  }
+  return delta;
 }
 
 /**
@@ -611,11 +611,9 @@ export function applyChapterToStoryState(params: {
     now,
   );
   const nextStateVersion = merged.stateVersion + 1;
-  const layeredSummaries = buildLayeredSummaries(merged.chapterSummaries, nextStateVersion);
   return {
     ...merged,
     stateVersion: nextStateVersion,
-    layeredSummaries,
     lastAnalyzedChapter: Math.max(merged.lastAnalyzedChapter, params.chapter.index),
     manifest: {
       ...merged.manifest,
@@ -630,35 +628,5 @@ export function applyChapterToStoryState(params: {
           fingerprint: merged.checkpoint.fingerprint,
         }
       : merged.checkpoint,
-  };
-}
-
-export function buildLayeredSummaries(rows: NovelStoryAnalysis['chapterSummaries'], stateVersion: number) {
-  const sorted = [...rows].sort((a, b) => a.chapter - b.chapter);
-  const group = (size: number, prefix: string) => {
-    const result: { id: string; fromChapter: number; toChapter: number; summary: string; stateVersion: number }[] = [];
-    for (let index = 0; index < sorted.length; index += size) {
-      const slice = sorted.slice(index, index + size);
-      if (!slice.length) continue;
-      result.push({
-        id: `${prefix}-${slice[0].chapter}-${slice.at(-1)!.chapter}`,
-        fromChapter: slice[0].chapter,
-        toChapter: slice.at(-1)!.chapter,
-        summary: slice.map((row) => `第${row.chapter}章：${row.events}；${row.stateChanges}`).join(' ').slice(0, prefix === 'scene' ? 1200 : 3000),
-        stateVersion,
-      });
-    }
-    return result;
-  };
-  const scenes = group(5, 'scene');
-  const volumes = group(25, 'volume');
-  return {
-    scenes,
-    volumes,
-    book: {
-      summary: volumes.map((item) => item.summary).join(' ').slice(-6000),
-      throughChapter: sorted.at(-1)?.chapter ?? 0,
-      stateVersion,
-    },
   };
 }

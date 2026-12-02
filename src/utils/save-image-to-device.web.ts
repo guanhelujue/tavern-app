@@ -1,5 +1,6 @@
 function extensionFromUri(uri: string) {
   const mimeType = uri.match(/^data:([^;,]+)/)?.[1];
+  if (mimeType?.includes('svg')) return 'svg';
   if (mimeType?.includes('png')) return 'png';
   if (mimeType?.includes('webp')) return 'webp';
   if (mimeType?.includes('gif')) return 'gif';

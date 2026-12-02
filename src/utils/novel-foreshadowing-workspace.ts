@@ -1,5 +1,5 @@
 import type { Novel, NovelForeshadowing } from '@/types/tavern';
-import { readNovelBlueprint } from '@/features/novel-creation/legacy-novel-adapter';
+import { readNovelBlueprint } from '@/domain/novel-creation/legacy-adapter';
 
 const clean = (value: unknown) => (typeof value === 'string' ? value.trim() : '');
 
@@ -35,14 +35,22 @@ export function importLegacyForeshadowings(
   return next;
 }
 
-export function formatNovelForeshadowingContext(novel: Novel): string {
-  const items = novel.foreshadowings ?? [];
+export function formatNovelForeshadowingContext(novel: Novel, chapterIndex?: number, writingQuery?: string): string {
+  const query = writingQuery?.toLocaleLowerCase();
+  const items = (novel.foreshadowings ?? [])
+    .filter((item) => !item.stale && (query === undefined || (item.keyword.trim() && query.includes(item.keyword.trim().toLocaleLowerCase()))))
+    .filter((item) => chapterIndex === undefined || (
+      (item.plantedChapterIndex <= 0 || item.plantedChapterIndex <= chapterIndex)
+      && (query !== undefined || !item.dueAfterChapterIndex || item.dueAfterChapterIndex <= chapterIndex)
+      && (!item.fulfilledChapterIndex || item.fulfilledChapterIndex <= chapterIndex)
+    ))
+    .slice(0, 8);
   if (!items.length) return '';
   const lines = items.map((item) => {
     const placement = item.plantedChapterIndex > 0 ? `第${item.plantedChapterIndex}章埋设` : '待埋设';
-    const due = item.dueAfterChapterIndex ? `，预计第${item.dueAfterChapterIndex}章后回收` : '';
+    const due = query === undefined && item.dueAfterChapterIndex ? `，预计第${item.dueAfterChapterIndex}章后回收` : '';
     const state = item.status === 'open' ? '未回收' : item.status === 'fulfilled' ? `已回收${item.fulfilledChapterIndex ? `（第${item.fulfilledChapterIndex}章）` : ''}` : '已放弃（不要重新引入）';
-    return `- ${item.keyword}｜${state}｜${placement}${due}：${item.description}${item.note ? `（备注：${item.note}）` : ''}`;
+    return `- ${item.keyword}｜${state}｜${placement}${due}：${item.description}${query === undefined && item.note ? `（备注：${item.note}）` : ''}`;
   });
   return `【伏笔账本】\n这是作者维护的规划；同名伏笔与旧分析冲突时以账本为准。待埋设不代表已经发生；已回收不要再次设为悬念，已放弃不要重新引入。\n${lines.join('\n')}`;
 }

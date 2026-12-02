@@ -1,4 +1,5 @@
 import type { SQLiteDatabase } from 'expo-sqlite';
+import { runDatabaseWrite } from '@/db/transaction';
 
 import { getAppDatabase } from '@/db/database';
 import { serializeChapterMetadata, serializeNovelMetadata } from '@/db/novel-metadata';
@@ -120,26 +121,7 @@ async function withExclusiveTransaction<T>(
   db: SQLiteDatabase,
   task: (transaction: SQLiteDatabase) => Promise<T>,
 ) {
-  const exclusive = db as SQLiteDatabase & {
-    withExclusiveTransactionAsync?: (
-      callback: (transaction: SQLiteDatabase) => Promise<void>,
-    ) => Promise<void>;
-  };
-  if (typeof exclusive.withExclusiveTransactionAsync === 'function') {
-    let result!: T;
-    await exclusive.withExclusiveTransactionAsync(async (transaction) => {
-      result = await task(transaction);
-    });
-    return result;
-  }
-  if (typeof db.withTransactionAsync === 'function') {
-    let result!: T;
-    await db.withTransactionAsync(async () => {
-      result = await task(db);
-    });
-    return result;
-  }
-  return task(db);
+  return runDatabaseWrite(db, task);
 }
 
 async function findExistingCommit(
@@ -156,14 +138,9 @@ async function findExistingCommit(
   );
 }
 
-function outboxKinds(
-  boundaries: NovelAuditBoundaries | undefined,
-  needsProjectionRebuild: boolean,
-) {
+function outboxKinds(needsProjectionRebuild: boolean) {
   const kinds: string[] = [];
   if (needsProjectionRebuild) kinds.push('projection-rebuild');
-  if (boundaries?.scene) kinds.push('scene-consistency-audit');
-  if (boundaries?.volume) kinds.push('volume-consistency-audit');
   return kinds;
 }
 
@@ -271,7 +248,7 @@ export async function commitNovelChapter(
       writingStyle: input.novel.writingStyle,
       createdAt: input.novel.createdAt,
       updatedAt: input.createdAt,
-      jsonExtra: serializeNovelMetadata(recordOf(input.novel)),
+      jsonExtra: serializeNovelMetadata(recordOf(input.novel), { includeLore: false }),
       storyAnalysisJson: JSON.stringify(input.nextAnalysis),
       canonRevision: input.novel.canonRevision ?? 0,
     });
@@ -482,7 +459,7 @@ export async function commitNovelChapter(
       );
     }
 
-    for (const jobType of outboxKinds(input.auditBoundaries, needsProjectionRebuild)) {
+    for (const jobType of outboxKinds(needsProjectionRebuild)) {
       const jobKey = `${jobType}:${canonRevision}`;
       await transaction.runAsync(
         'INSERT OR IGNORE INTO audit_outbox ' +

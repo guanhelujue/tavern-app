@@ -1,4 +1,3 @@
-import { router, type Href } from "expo-router";
 import { useMemo, useState } from "react";
 import { Pressable, StyleSheet, View, useWindowDimensions } from "react-native";
 
@@ -8,7 +7,6 @@ import { Spacing } from "@/constants/theme";
 import { useTheme } from "@/hooks/use-theme";
 import {
   dedupeCharactersInAnalysis,
-  detectMisalignedStoryAnalysis,
   normalizeAnalysisEntityIds,
 } from "@/services/novel-story-state";
 import { useTavernStore } from "@/store/tavern-store";
@@ -18,7 +16,7 @@ import type {
   NovelTimelineEvent,
 } from "@/types/tavern";
 
-type KnowledgeSection = "plots" | "events";
+type KnowledgeSection = "plots" | "events" | "facts";
 
 const PLOT_KIND_LABEL: Record<NovelPlotThread["kind"], string> = {
   main: "主线",
@@ -51,67 +49,14 @@ export function KnowledgePanel({ novelId }: { novelId: string }) {
       dedupeCharactersInAnalysis(novel.novelStoryAnalysis),
     );
   }, [novel]);
-  const finalChapterCount = (novel?.chapters ?? []).filter(
-    (chapter) => chapter.status === "final",
-  ).length;
-
-  const navigate = (path: string) => router.push(path as Href);
+  const finalChapterIndexes = new Set((novel?.chapters ?? [])
+    .filter((chapter) => chapter.status === "final").map((chapter) => chapter.index));
 
   return (
     <WorkbenchPanel
       title="剧情资料"
-      subtitle="正文分析生成的只读资料；正式设定请在统一知识页维护。"
+      subtitle="查看定稿章节提取的剧情线、事件与世界事实。"
     >
-      <View
-        style={[
-          [styles.entryCard, mobile && styles.mobileCard],
-          {
-            backgroundColor: theme.backgroundSelected,
-            borderColor: theme.border,
-          },
-        ]}
-      >
-        <ThemedText type="smallBold">统一设定入口</ThemedText>
-        <ThemedText type="small" themeColor="textMuted">
-          人物卡、世界设定和伏笔都使用同一套正式编辑页面，修改会直接供后续写作读取。
-        </ThemedText>
-        <View style={styles.entryActions}>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="打开人物"
-            onPress={() => navigate(`/novel/knowledge/characters/${novelId}`)}
-            style={[styles.entryButton, { borderColor: theme.border }]}
-          >
-            <ThemedText type="smallBold" themeColor="accent">
-              人物
-            </ThemedText>
-          </Pressable>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="打开知识库（世界设定）"
-            onPress={() => navigate(`/novel/knowledge/lore/${novelId}`)}
-            style={[styles.entryButton, { borderColor: theme.border }]}
-          >
-            <ThemedText type="smallBold" themeColor="accent">
-              知识库
-            </ThemedText>
-            <ThemedText type="small" themeColor="textMuted">
-              世界设定
-            </ThemedText>
-          </Pressable>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="打开伏笔管理"
-            onPress={() => navigate(`/novel/foreshadows/${novelId}`)}
-            style={[styles.entryButton, { borderColor: theme.border }]}
-          >
-            <ThemedText type="smallBold" themeColor="accent">
-              伏笔管理
-            </ThemedText>
-          </Pressable>
-        </View>
-      </View>
-
       <View
         style={[
           [styles.segmentRow, mobile && styles.mobileSegmentRow],
@@ -122,6 +67,7 @@ export function KnowledgePanel({ novelId }: { novelId: string }) {
           [
             ["plots", "剧情"],
             ["events", "事件"],
+            ["facts", "世界事实"],
           ] as const
         ).map(([key, label]) => {
           const active = section === key;
@@ -153,24 +99,28 @@ export function KnowledgePanel({ novelId }: { novelId: string }) {
       {!analysis ? (
         <View style={styles.emptyBlock}>
           <ThemedText type="small" themeColor="textMuted">
-            还没有剧情资料。可以先到“状态分析”提取正文中的剧情线和事件；人物与世界设定仍可直接从上方统一入口维护。
+            还没有剧情资料。章节定稿后可在这里查看提取的记录。
           </ThemedText>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="打开状态分析"
-            onPress={() =>
-              navigate(`/novel/workbench/${novelId}?focus=analysis`)
-            }
-          >
-            <ThemedText type="smallBold" themeColor="accent">
-              去状态分析 →
-            </ThemedText>
-          </Pressable>
         </View>
       ) : section === "plots" ? (
         <PlotSection analysis={analysis} />
+      ) : section === "events" ? (
+        <EventSection analysis={analysis} finalChapterIndexes={finalChapterIndexes} />
+      ) : analysis.worldFacts.length ? (
+        <View style={styles.section}>
+          {analysis.worldFacts.map(fact => <View key={fact.id} style={[styles.listCard, { borderColor: theme.border, backgroundColor: theme.backgroundElement }]}>
+            <View style={styles.listRowHeader}>
+              <ThemedText type="smallBold" style={styles.listTitle}>{fact.subject}</ThemedText>
+              {fact.stale ? <TagChip label="来源待核实" /> : fact.canon ? <TagChip label="已定稿" /> : null}
+            </View>
+            <ThemedText>{fact.content}</ThemedText>
+            <ThemedText type="small" themeColor="textMuted">
+              {fact.sourceChapter ? `来源 · 第 ${fact.sourceChapter} 章` : "全书性设定"}{fact.validUntilChapter != null ? ` · 有效至第 ${fact.validUntilChapter} 章` : ""}
+            </ThemedText>
+          </View>)}
+        </View>
       ) : (
-        <EventSection analysis={analysis} totalChapters={finalChapterCount} />
+        <EmptyHint text="暂无从定稿章节提取的世界事实。" />
       )}
     </WorkbenchPanel>
   );
@@ -234,16 +184,13 @@ function PlotSection({ analysis }: { analysis: NovelStoryAnalysis }) {
 
 function EventSection({
   analysis,
-  totalChapters,
+  finalChapterIndexes,
 }: {
   analysis: NovelStoryAnalysis;
-  totalChapters: number;
+  finalChapterIndexes: Set<number>;
 }) {
   const theme = useTheme();
-  const misaligned = useMemo(
-    () => detectMisalignedStoryAnalysis(analysis, totalChapters),
-    [analysis, totalChapters],
-  );
+  const misaligned = analysis.chapterSummaries.some((row) => !finalChapterIndexes.has(row.chapter));
   const timeline = useMemo(
     () => [...analysis.timeline].sort((a, b) => a.chapter - b.chapter),
     [analysis.timeline],
@@ -269,10 +216,7 @@ function EventSection({
             章节编号异常
           </ThemedText>
           <ThemedText type="small" themeColor="textMuted">
-            检测到章节摘要编号被整体推高（例如全书 {totalChapters} 章，却记录了{" "}
-            {summaries.length}{" "}
-            条），会导致续写上下文引用错误的章节号。请到「分析」tab
-            重新运行一次状态分析，系统会自动重置错位数据并重新生成。
+            已有摘要的章节编号与定稿记录不一致，请对照原文章节核实。
           </ThemedText>
         </View>
       ) : null}
@@ -386,21 +330,6 @@ function TagChip({ label }: { label: string }) {
 
 const styles = StyleSheet.create({
   section: { gap: Spacing.two },
-  entryCard: {
-    borderRadius: 14,
-    borderWidth: StyleSheet.hairlineWidth,
-    padding: Spacing.two,
-    gap: 8,
-  },
-  mobileCard: { borderRadius: 12, padding: 16 },
-  entryActions: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
-  entryButton: {
-    minHeight: 44,
-    borderRadius: 10,
-    borderWidth: StyleSheet.hairlineWidth,
-    paddingHorizontal: 12,
-    justifyContent: "center",
-  },
   segmentRow: { flexDirection: "row", borderRadius: 12, padding: 3, gap: 4 },
   mobileSegmentRow: { minHeight: 48, padding: 4 },
   segmentItem: {

@@ -254,8 +254,53 @@ export function buildStoryStateCanon(analysis: NovelStoryAnalysis | null): strin
   return canonParts.join('\n\n');
 }
 
+function buildForecastStoryStateCanon(
+  analysis: NovelStoryAnalysis | null,
+  divergenceChapter: number,
+): string {
+  if (!analysis) return '';
+
+  const states = new Map<string, NovelStoryAnalysis['characterStates'][number]>();
+  for (const state of analysis.characterStates) {
+    if (!state.stale && state.atChapter <= divergenceChapter && state.atChapter >= (states.get(state.characterId)?.atChapter ?? 0)) {
+      states.set(state.characterId, state);
+    }
+  }
+  const scopedAnalysis: NovelStoryAnalysis = {
+    ...analysis,
+    characters: analysis.lastAnalyzedChapter <= divergenceChapter ? analysis.characters.filter((item) => !item.stale) : [],
+    worldFacts: analysis.worldFacts.filter((fact) => !fact.stale
+      && fact.sourceChapter <= divergenceChapter
+      && fact.validFromChapter <= divergenceChapter
+      && (fact.validUntilChapter === undefined || divergenceChapter <= fact.validUntilChapter)),
+    characterStates: [...states.values()],
+    hooks: analysis.hooks
+      .filter((hook) => !hook.stale
+        && hook.startChapter <= divergenceChapter
+        && hook.lastAdvancedChapter <= divergenceChapter
+        && hook.status !== 'resolved'
+        && hook.resolvedChapter === undefined),
+    plotThreads: analysis.lastAnalyzedChapter <= divergenceChapter
+      ? analysis.plotThreads.filter((thread) => !thread.stale && thread.startChapter <= divergenceChapter) : [],
+  };
+  return buildStoryStateCanon(scopedAnalysis);
+}
+
+function buildReliableChapterSummary(
+  analysis: NovelStoryAnalysis | null,
+  chapterIndex: number,
+): string {
+  const summary = analysis?.chapterSummaries.find((item) => item.chapter === chapterIndex && !item.stale);
+  if (!summary) return '';
+  return [summary.events, summary.stateChanges, summary.hookActivity, summary.mood]
+    .map((item) => item.trim())
+    .filter(Boolean)
+    .join('；');
+}
+
 function buildForecastUserPrompt(params: {
   novelName: string;
+  gameRules?: string;
   mode: 'continue' | 'ending';
   divergenceChapter: number;
   analysis: NovelStoryAnalysis | null;
@@ -264,14 +309,14 @@ function buildForecastUserPrompt(params: {
 }): string {
   const { analysis } = params;
 
-  const canon = buildStoryStateCanon(analysis);
+  const canon = buildForecastStoryStateCanon(analysis, params.divergenceChapter);
 
-  const recentBlock =
-    params.recentChapters.length > 0
-      ? `\n【最近剧情结尾】\n${params.recentChapters
-          .map((chapter) => `第${chapter.index}章 ${chapter.title}\n${chapter.content.slice(-1500)}`)
-          .join('\n\n')}`
-      : '';
+  const recent = params.recentChapters.filter((chapter) => chapter.status === 'final' && chapter.index <= params.divergenceChapter)
+    .sort((left, right) => left.index - right.index).slice(-3);
+  const recentBlock = recent.map((chapter) => {
+    const summary = buildReliableChapterSummary(analysis, chapter.index);
+    return `第${chapter.index}章 ${chapter.title}${summary ? `\n本章摘要：${summary}` : ''}\n${chapter.content.slice(-1500)}`;
+  }).join('\n\n');
 
   const guideLines = [
     `结局倾向：${params.userGuide.endingPreference || '（未指定）'}`,
@@ -282,7 +327,8 @@ function buildForecastUserPrompt(params: {
 
   return `小说《${params.novelName}》，分歧点：第 ${params.divergenceChapter} 章之后。
 
-${canon || '（尚无结构化状态分析，依据原始正文推演）'}
+${params.gameRules?.trim() ? `【作者约束】\n${params.gameRules.trim()}\n\n` : ''}${canon || '（依据原始正文推演）'}
+【最近剧情结尾】
 ${recentBlock}
 
 【用户要求】
@@ -297,10 +343,11 @@ ${guideLines}
 
 export type GenerateForecastOptions = {
   novelName: string;
+  gameRules?: string;
   mode: 'continue' | 'ending';
   divergenceChapter: number;
   stateVersion: number;
-  /** 推演时的正史指纹（stale 判定用）。 */
+  /** 推演采用的定稿章节内容指纹。 */
   fingerprint: string;
   analysis: NovelStoryAnalysis | null;
   /** 分歧点附近章节（用于「最近剧情结尾」）。 */
@@ -308,6 +355,7 @@ export type GenerateForecastOptions = {
   userGuide: { endingPreference: string; targetLength: string; mustKeep: string; mustAvoid: string };
   completion: LlmCompletion;
   horizon?: number;
+  signal?: AbortSignal;
 };
 
 export async function generateForecastRoutes(
@@ -318,6 +366,7 @@ export async function generateForecastRoutes(
   const systemPrompt = buildForecastSystemPrompt(options.mode);
   const userPrompt = buildForecastUserPrompt({
     novelName: options.novelName,
+    gameRules: options.gameRules,
     mode: options.mode,
     divergenceChapter: options.divergenceChapter,
     analysis: options.analysis,
@@ -330,16 +379,18 @@ export async function generateForecastRoutes(
     { role: 'user', content: userPrompt },
   ];
 
-  const first = await options.completion(messages, 'story-forecast');
+  const first = await options.completion(messages, 'story-forecast', options.signal);
   const result = await recoverStructuredResponse(first, {
     validate: (value) => { parseForecastOutput(JSON.stringify(value), FORECAST_MIN_ROUTES); return true; },
-    repair: async (repairPrompt) => options.completion([
+    repair: async (repairPrompt, signal) => options.completion([
       ...messages,
       { role: 'assistant', content: first.content },
       { role: 'user', content: repairPrompt },
-    ], 'story-forecast-repair'),
+    ], 'story-forecast-repair', signal ?? options.signal),
   });
-  const parsed = parseForecastOutput(result.content, FORECAST_MIN_ROUTES);
+  // structured-response already validated and retained the parsed value; avoid
+  // serializing it back to JSON only to parse it again.
+  const parsed = result.jsonRecovery.value as ForecastModelOutput;
   const now = new Date().toISOString();
 
   const forecast: NovelForecast = {

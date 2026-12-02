@@ -53,8 +53,24 @@ describe('independent task model routing', () => {
   it('reports a missing bound provider and maps agents to their task routes', () => {
     expect(() => resolveApiSettings({ a: provider('a', 'm', true) }, normalizeGenerationSettings({ ...defaultGenerationSettings, taskModelBindings: { inspiration: { providerId: 'gone', modelId: 'm' } } }), { task: 'inspiration', purpose: 'utility' })).toThrow('灵感');
     const providers = { a: provider('a', 'm', true), b: provider('b', 'chat', false) };
-    const settings = normalizeGenerationSettings({ ...defaultGenerationSettings, taskModelBindings: { chat: { providerId: 'b', modelId: 'chat' }, memory: { providerId: 'b', modelId: 'chat' } } });
-    expect(resolveAgentApiSettings(providers, settings, 'narrator').model).toBe('chat');
-    expect(resolveAgentApiSettings(providers, settings, 'memory').model).toBe('chat');
+    const settings = normalizeGenerationSettings({ ...defaultGenerationSettings, taskModelBindings: { writing: { providerId: 'b', modelId: 'chat' } } });
+    // The retired chat/memory task routes inherit their purpose lane defaults.
+    expect(resolveAgentApiSettings(providers, settings, 'narrator').model).toBe('m');
+    expect(resolveAgentApiSettings(providers, settings, 'memory').model).toBe('m');
+  });
+
+  it('clears a stale key when resolving an unauthenticated provider', () => {
+    const local = {
+      ...provider('local', 'local-model', true),
+      apiKey: 'stale-secret',
+      auth: 'none' as const,
+      protocol: 'openai-compatible' as const,
+    };
+
+    expect(resolveApiSettings({ local }, defaultGenerationSettings)).toMatchObject({
+      providerId: 'local',
+      auth: 'none',
+      apiKey: '',
+    });
   });
 });

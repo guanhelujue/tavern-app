@@ -1,5 +1,6 @@
 import { KeyboardAwareScrollView as ScrollView, KeyboardAwareTextInput as TextInput } from '@/components/ui/KeyboardAwareScrollView';
 import { Image } from 'expo-image';
+import { router } from 'expo-router';
 import { useMemo, useState } from 'react';
 import {
   Pressable,
@@ -10,17 +11,18 @@ import {
 import { ThemedText } from '@/components/themed-text';
 import { Fonts, Radius, Spacing } from '@/constants/theme';
 import { useTheme } from '@/hooks/use-theme';
-import type { Novel } from '@/types/tavern';
+import type { NovelLibraryEntry } from '@/store/novel-library-store';
 import { resolveNovelImageUri } from '@/utils/novel-images';
 
 type Filter = 'all' | 'active' | 'draft';
 
 export type DesktopNovelShelfProps = {
-  novels: Novel[];
+  novels: NovelLibraryEntry[];
   onOpen: (novelId: string) => void;
   onDelete: (novelId: string) => void;
   onCreate: () => void;
   onImport: () => void;
+  showModelBanner?: boolean;
 };
 
 const FILTERS: { key: Filter; label: string }[] = [
@@ -35,7 +37,7 @@ function formatUpdatedAt(value: string) {
   return `更新于 ${date.toLocaleDateString('zh-CN', { month: 'short', day: 'numeric' })}`;
 }
 
-export function DesktopNovelShelf({ novels, onOpen, onDelete, onCreate, onImport }: DesktopNovelShelfProps) {
+export function DesktopNovelShelf({ novels, onOpen, onDelete, onCreate, onImport, showModelBanner = false }: DesktopNovelShelfProps) {
   const theme = useTheme();
   const [contentWidth, setContentWidth] = useState(0);
   const [filter, setFilter] = useState<Filter>('all');
@@ -56,7 +58,7 @@ export function DesktopNovelShelf({ novels, onOpen, onDelete, onCreate, onImport
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }, [filter, novels, query]);
 
-  const chapterCount = novels.reduce((total, novel) => total + (novel.chapters?.length ?? 0), 0);
+  const chapterCount = novels.reduce((total, novel) => total + (novel.chapterCount ?? 0), 0);
   const activeCount = novels.filter((novel) => !novel.isDraft).length;
 
   return (
@@ -65,7 +67,7 @@ export function DesktopNovelShelf({ novels, onOpen, onDelete, onCreate, onImport
         <View style={styles.page} onLayout={(event) => setContentWidth(event.nativeEvent.layout.width)}>
           <View style={[styles.heroRow, contentWidth < 1040 && styles.heroCompact]}>
             <View style={styles.heroCopy}>
-              <ThemedText type="title" style={styles.title}>我的作品</ThemedText>
+              <ThemedText type="title" style={styles.title}>我的书架</ThemedText>
               <ThemedText themeColor="textSecondary" style={styles.subtitle}>
                 管理你的小说，继续上一次创作。
               </ThemedText>
@@ -89,6 +91,7 @@ export function DesktopNovelShelf({ novels, onOpen, onDelete, onCreate, onImport
             <Stat label="创作中" value={activeCount} theme={theme} />
             <Stat label="章节总数" value={chapterCount} theme={theme} />
           </View>
+          {showModelBanner && <Pressable accessibilityRole="button" onPress={() => router.push('/settings' as never)} style={[styles.modelBanner, { backgroundColor: theme.primaryContainer, borderColor: theme.outlineVariant }]}><ThemedText type="smallBold" themeColor="onPrimaryContainer">尚未配置可用模型，前往设置 →</ThemedText></Pressable>}
 
           <View style={styles.toolbar}>
             <View style={styles.filters}>
@@ -113,7 +116,7 @@ export function DesktopNovelShelf({ novels, onOpen, onDelete, onCreate, onImport
           </View>
 
           {novels.length === 0 ? (
-            <EmptyState title="书架还是空的" detail="填写世界名称与内容，进入工作台写作。" actionLabel="创建作品" onPress={onCreate} theme={theme} />
+            <EmptyState title="书架还是空的" detail="填写作品名称与主线大纲，进入工作台写作。" actionLabel="创建作品" onPress={onCreate} theme={theme} />
           ) : visibleNovels.length === 0 ? (
             <EmptyState title="没有匹配的作品" detail="换一个关键词，或清除筛选后继续浏览。" actionLabel="清除筛选" onPress={() => { setFilter('all'); setQuery(''); }} theme={theme} />
           ) : (
@@ -131,7 +134,7 @@ function Stat({ label, value, theme }: { label: string; value: number; theme: Re
   return <View style={styles.stat}><ThemedText type="code" themeColor="textSecondary">{label}</ThemedText><ThemedText style={[styles.statValue, { color: theme.text }]}>{value}</ThemedText></View>;
 }
 
-function NovelCard({ novel, width, onOpen, onDelete, theme }: { novel: Novel; width: number; onOpen: (id: string) => void; onDelete: (id: string) => void; theme: ReturnType<typeof useTheme> }) {
+function NovelCard({ novel, width, onOpen, onDelete, theme }: { novel: NovelLibraryEntry; width: number; onOpen: (id: string) => void; onDelete: (id: string) => void; theme: ReturnType<typeof useTheme> }) {
   const [hovered, setHovered] = useState(false);
   const imageUri = resolveNovelImageUri(novel.coverImageUri);
   const description = novel.shortIntro || novel.detailedIntro || '还没有简介，从第一章开始塑造这个世界。';
@@ -146,7 +149,7 @@ function NovelCard({ novel, width, onOpen, onDelete, theme }: { novel: Novel; wi
       <View style={styles.cardBody}>
         <View style={styles.cardHeading}><ThemedText type="subtitle" numberOfLines={1} style={styles.cardTitle}>{novel.name}</ThemedText><ThemedText type="code" themeColor="textSecondary">{formatUpdatedAt(novel.updatedAt)}</ThemedText></View>
         <ThemedText type="small" themeColor="textSecondary" numberOfLines={2} style={styles.description}>{description}</ThemedText>
-        <View style={[styles.cardMeta, { borderTopColor: theme.outlineVariant }]}><ThemedText type="code" themeColor="textSecondary" numberOfLines={1} style={{ flex: 1 }}>{novel.worldName || '未命名世界'}</ThemedText><ThemedText type="code" themeColor="textSecondary">{novel.chapters?.length ?? 0} 章</ThemedText></View>
+        <View style={[styles.cardMeta, { borderTopColor: theme.outlineVariant }]}><ThemedText type="code" themeColor="textSecondary" numberOfLines={1} style={{ flex: 1 }}>{novel.worldName || '未命名世界'}</ThemedText><ThemedText type="code" themeColor="textSecondary">{novel.chapterCount} 章</ThemedText></View>
       </View>
     </Pressable>
     <Pressable accessibilityRole="button" accessibilityLabel={`删除作品 ${novel.name}`} onPress={() => onDelete(novel.id)} style={({ pressed }) => [styles.deleteAction, { borderTopColor: theme.outlineVariant }, pressed && styles.pressed]}>
@@ -197,4 +200,5 @@ const styles = StyleSheet.create({
   empty: { minHeight: 260, alignItems: 'center', justifyContent: 'center', padding: Spacing.five, borderWidth: StyleSheet.hairlineWidth, borderRadius: Radius.medium, gap: Spacing.two },
   emptySignal: { width: 36, height: 4, marginBottom: Spacing.two },
   emptyDetail: { textAlign: 'center', maxWidth: 440, marginBottom: Spacing.two },
+  modelBanner: { minHeight: 48, borderWidth: StyleSheet.hairlineWidth, borderRadius: Radius.small, paddingHorizontal: Spacing.three, justifyContent: 'center' },
 });

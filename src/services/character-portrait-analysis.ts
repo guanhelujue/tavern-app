@@ -1,16 +1,15 @@
 import { parseAiJson } from '@/utils/ai-json';
-import { normalizeCharacterAiSummary } from '../features/character-dossier-v2/ai-summary';
-import { CHARACTER_PRIVATE_DOSSIER_SCHEMA } from '../features/character-dossier-v2/generation-prompt';
+import { normalizeCharacterAiSummary } from '../domain/character-dossier-v2/ai-summary';
+import { CHARACTER_PRIVATE_DOSSIER_SCHEMA } from '../domain/character-dossier-v2/generation-prompt';
 import { buildNsfwCharacterCreatePrompt } from '../constants/content-scale';
 import {
   mergeCharacterDossierV2,
-  normalizeCharacterDossierV2,
-} from '../features/character-dossier-v2/model';
+} from '../domain/character-dossier-v2/model';
 import {
   buildPortraitFieldProposals,
   type PortraitFieldProposal,
   type PortraitProposalSource,
-} from '../features/character-dossier-v2/portrait-proposal';
+} from '../domain/character-dossier-v2/portrait-proposal';
 import {
   geminiPermissiveSafetySettings,
   normalizeGeminiModelId,
@@ -21,6 +20,7 @@ import type { ApiSettings, NovelCastCharacter } from '../types/tavern';
 import { asRecord, asString } from '../utils/helpers';
 import { readNovelImageAsInlineData } from '../utils/novel-images';
 import { recoverStructuredResponse } from './structured-response';
+import { postJson } from './llm/transport';
 
 type PortraitAnalysisPayload = {
   cast?: Record<string, unknown>;
@@ -45,33 +45,19 @@ export function buildCharacterPortraitAnalysisSystemPrompt(
   _nsfwPrompt?: string,
   target: CharacterPortraitAnalysisTarget = 'public',
 ) {
-  if (target === 'private') {
-    return `你是小说角色私密档案的视觉取证员。用户会提供一张虚构角色的私密参考图、当前草稿和世界设定。
-
-只处理 dossierV2.private：从图片记录可见的稳定私密身体特征；无法从静态图片直接看出的敏感区域、身体反应、经验、偏好与习惯，只能结合当前人设作自洽的虚构推演，并在 fieldEvidence 中标为 inferred。不得修改 cast 或 dossierV2.public，不得把姿势、动作、临时状态、摄影风格或光线写成稳定身体特征，不得识别现实人物。
-
-只输出一个可解析 JSON，不要 Markdown 或解释：
-{
-  "cast": {},
-  "dossierV2": {
-    "version": 2,
-    "public": {},
-    "private": "按下方对应性别输出完整对象"
-  },
-  "aiSummary": { "version": 1, "privateFacts": ["只放稳定私密事实"] },
-  "fieldEvidence": {
-    "dossierV2.private.intimateBody": "observed",
-    "dossierV2.private.sexualResponse": "inferred",
-    "dossierV2.private.intimacyProfile": "inferred"
-  }
-}
-
-内容模式：NSFW。只生成虚构角色的稳定私密档案，不写正在发生的性行为场景。
+  const targetFocus = target === 'private'
+    ? '当前图片是私密参考图：优先核对可见私密特征，但仍须同时返回公开档案。'
+    : '当前图片是日常参考图：优先核对公开可见特征；私密档案只能结合既有人设作谨慎推演。';
+  const privateInstructions = nsfwEnabled
+    ? `
+NSFW 模式：这一次响应必须同时返回 dossierV2.public 与 dossierV2.private 两个核心档案块，以及 aiSummary 中对应的公开摘要和 privateFacts。target 只表示本次图片的参考重点，不是剥离另一页输出的开关。
+私密字段只有在图片明确可见时才标为 observed；静态图片无法直接看出的敏感区域、身体反应、经验、偏好与习惯，只能结合当前人设作自洽的虚构推演，并在 fieldEvidence 中标为 inferred。不得把私密推演伪装成图像可见事实。
 ${CHARACTER_PRIVATE_DOSSIER_SCHEMA}
-${buildNsfwCharacterCreatePrompt(true)}`;
-  }
+${buildNsfwCharacterCreatePrompt(true)}`
+    : `
+非 NSFW 模式：只生成公开档案。dossierV2.private 必须为 null，aiSummary.privateFacts 必须为空数组，不得生成、推演或写入任何私密字段。`;
 
-  return `你是小说角色档案的视觉取证员与人设设计师。用户会提供一张角色参考图、当前草稿和世界设定。
+  return `你是小说角色档案的视觉取证员与人设设计师。用户会提供一张虚构角色参考图、当前草稿和世界设定。
 
 先从图片中提取可见事实：脸型、五官、头发、肤色、年龄阶段、身材轮廓、姿态、服装、配饰、表情与明确身份线索；再结合世界设定对无法直接看出的姓名、职业、精确身体数值、性格、说话方式、背景与动机做一套自洽的虚构补全。
 
@@ -94,7 +80,7 @@ ${buildNsfwCharacterCreatePrompt(true)}`;
       "birthDate":"", "residence":"", "bodyFat":"", "measurements":"", "shoeSize":"",
       "bodyStats":"", "clothingStyle":"", "personalityAndLife":""
     },
-    "private":null
+    "private": ${nsfwEnabled ? '"按下方对应性别输出完整对象"' : 'null'}
   },
   "aiSummary": {
     "version":1,
@@ -110,7 +96,8 @@ ${buildNsfwCharacterCreatePrompt(true)}`;
   }
 }
 
-内容模式：日常公开档案。无论全局 NSFW 是否开启，都必须保持 dossierV2.private = null，aiSummary.privateFacts 必须为空数组；不得根据日常照生成或推断私密字段。`;
+${targetFocus}
+${privateInstructions}`;
 }
 
 function extractJsonObject(raw: string): PortraitAnalysisPayload | null {
@@ -142,21 +129,6 @@ function openAiEndpoint(baseUrl: string, path: 'chat/completions' | 'responses')
   const root = endpointRoot(baseUrl);
   if (root.endsWith(`/${path}`)) return root;
   return /\/v1$/i.test(root) ? `${root}/${path}` : `${root}/v1/${path}`;
-}
-
-function headersFor(apiSettings: ApiSettings) {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  const apiKey = apiSettings.apiKey.trim();
-  if (!apiKey) return headers;
-  if (apiSettings.protocol === 'anthropic-messages' || apiSettings.auth === 'x-api-key') {
-    headers['x-api-key'] = apiKey;
-    headers['anthropic-version'] = '2023-06-01';
-  } else if (apiSettings.protocol === 'google-generate-content' || apiSettings.auth === 'x-goog-api-key') {
-    headers['x-goog-api-key'] = apiKey;
-  } else {
-    headers.Authorization = `Bearer ${apiKey}`;
-  }
-  return headers;
 }
 
 function responseText(payload: unknown, protocol: ApiSettings['protocol']) {
@@ -211,28 +183,8 @@ function fill(current: string | null | undefined, generated: unknown) {
 function mergeVisibleCharacter(
   current: NovelCastCharacter,
   payload: PortraitAnalysisPayload,
-  target: CharacterPortraitAnalysisTarget,
+  nsfwEnabled: boolean,
 ): NovelCastCharacter {
-  if (target === 'private') {
-    const currentDossier = normalizeCharacterDossierV2(current.dossierV2, current);
-    const mergedDossier = mergeCharacterDossierV2(
-      current.dossierV2,
-      payload.dossierV2,
-      current,
-      { includePrivate: true },
-    );
-    const dossierV2 = { ...mergedDossier, public: currentDossier.public };
-    const withDossier = { ...current, dossierV2 };
-    return {
-      ...withDossier,
-      aiSummary: normalizeCharacterAiSummary(
-        current.aiSummary ?? payload.aiSummary,
-        withDossier,
-        dossierV2,
-      ),
-    };
-  }
-
   const cast = asRecord(payload.cast) ?? {};
   const merged: NovelCastCharacter = {
     ...current,
@@ -256,7 +208,7 @@ function mergeVisibleCharacter(
     current.dossierV2,
     payload.dossierV2,
     merged,
-    { includePrivate: false },
+    { includePrivate: nsfwEnabled },
   );
   const withDossier = { ...merged, dossierV2 };
   return {
@@ -279,6 +231,7 @@ export async function analyzeCharacterPortrait({
   nsfwEnabled = false,
   nsfwPrompt,
   target = 'public',
+  signal,
 }: {
   apiSettings: ApiSettings;
   imageUri: string;
@@ -289,11 +242,12 @@ export async function analyzeCharacterPortrait({
   nsfwEnabled?: boolean;
   nsfwPrompt?: string;
   target?: CharacterPortraitAnalysisTarget;
+  signal?: AbortSignal;
 }): Promise<CharacterPortraitAnalysisResult> {
   if (target === 'private' && !nsfwEnabled) {
     throw new Error('私密照识图仅在 NSFW 模式开启时可用。');
   }
-  const image = await readNovelImageAsInlineData(imageUri);
+  const image = await readNovelImageAsInlineData(imageUri, signal);
   const model = apiSettings.model.trim();
   const protocol = apiSettings.protocol
     ?? (apiSettings.providerId === 'gemini' ? 'google-generate-content' : 'openai-compatible');
@@ -315,7 +269,7 @@ export async function analyzeCharacterPortrait({
       speechStyle: current.speechStyle,
       background: current.background,
       motive: current.motive,
-      dossierV2: target === 'private'
+      dossierV2: nsfwEnabled
         ? current.dossierV2
         : current.dossierV2
           ? { ...current.dossierV2, private: null }
@@ -323,8 +277,8 @@ export async function analyzeCharacterPortrait({
     })}`,
     userInstruction?.trim() ? `作者补充：${userInstruction.trim()}` : '',
     target === 'private'
-      ? '请按系统规则读取私密图片，只补全这一个虚构角色的私密档案。'
-      : '请按系统规则读取日常图片，只补全这一个虚构角色的公开档案。',
+      ? '请按系统规则读取私密图片，重点核对私密特征，同时在同一响应中返回公开与私密两个核心档案。'
+      : '请按系统规则读取日常图片，重点核对公开特征，同时在同一响应中返回公开与私密两个核心档案（非 NSFW 时私密块必须隔离）。',
   ].filter(Boolean).join('\n\n');
 
   let endpoint = '';
@@ -332,7 +286,6 @@ export async function analyzeCharacterPortrait({
   if (protocol === 'google-generate-content') {
     const root = resolveGeminiNativeRoot(apiSettings.baseUrl);
     endpoint = `${root}/models/${encodeURIComponent(normalizeGeminiModelId(model))}:generateContent`;
-    if (apiSettings.apiKey.trim()) endpoint += `?key=${encodeURIComponent(apiSettings.apiKey.trim())}`;
     body = {
       systemInstruction: { parts: [{ text: systemPrompt }] },
       contents: [{ role: 'user', parts: [
@@ -383,17 +336,13 @@ export async function analyzeCharacterPortrait({
   }
 
   const controller = new AbortController();
+  const abortFromCaller = () => controller.abort();
+  if (signal?.aborted) controller.abort();
+  else signal?.addEventListener('abort', abortFromCaller, { once: true });
   const timeoutId = setTimeout(() => controller.abort(), Math.max(30_000, apiSettings.requestTimeoutMs));
   try {
-    const response = await fetch(endpoint, {
-      method: 'POST',
-      headers: headersFor({ ...apiSettings, protocol }),
-      body: JSON.stringify(body),
-      signal: controller.signal,
-    });
-    const raw = await response.text();
-    let responsePayload: unknown;
-    try { responsePayload = raw ? JSON.parse(raw) : null; } catch { responsePayload = null; }
+    const transport = await postJson(endpoint, body, apiSettings, protocol, controller.signal);
+    const { response, payload: responsePayload, raw } = transport;
     if (!response.ok) {
       const message = asString(asRecord(asRecord(responsePayload)?.error)?.message) || raw;
       throw new Error(message || `识图请求失败（HTTP ${response.status}）。`);
@@ -404,7 +353,11 @@ export async function analyzeCharacterPortrait({
       validate: (value) => {
         const record = asRecord(value);
         const dossier = asRecord(record.dossierV2);
-        return Boolean(asRecord(record.cast).name && dossier.version === 2 && dossier.public && typeof dossier.public === 'object');
+        const rawCast = record.cast;
+        const castIsValid = Boolean(rawCast && typeof rawCast === 'object' && !Array.isArray(rawCast));
+        const publicIsValid = dossier.public && typeof dossier.public === 'object' && !Array.isArray(dossier.public);
+        const privateIsValid = !nsfwEnabled || (dossier.private && typeof dossier.private === 'object' && !Array.isArray(dossier.private));
+        return Boolean(castIsValid && dossier.version === 2 && publicIsValid && privateIsValid);
       },
       repair: async (repairPrompt, signal) => {
         const repairMessages = [
@@ -427,10 +380,8 @@ export async function analyzeCharacterPortrait({
         } else {
           repairBody = { model, temperature: 0.2, max_tokens: 3600, stream: false, messages: repairMessages };
         }
-        const repairResponse = await fetch(endpoint, { method: 'POST', headers: headersFor({ ...apiSettings, protocol }), body: JSON.stringify(repairBody), signal });
-        const repairRaw = await repairResponse.text();
-        let repairPayload: unknown;
-        try { repairPayload = repairRaw ? JSON.parse(repairRaw) : null; } catch { repairPayload = null; }
+        const repairTransport = await postJson(endpoint, repairBody, apiSettings, protocol, signal);
+        const { response: repairResponse, payload: repairPayload } = repairTransport;
         if (!repairResponse.ok) throw new Error(`视觉 JSON 修复失败（HTTP ${repairResponse.status}）。`);
         return { content: responseText(repairPayload, protocol), ...usageFromPayload(repairPayload, protocol) };
       },
@@ -440,20 +391,27 @@ export async function analyzeCharacterPortrait({
       throw new Error('视觉模型未返回可用的角色档案。');
     }
     const usage = { promptTokens: repairedResponse.promptTokens, completionTokens: repairedResponse.completionTokens };
-    const character = mergeVisibleCharacter(current, parsed, target);
+    const character = mergeVisibleCharacter(current, parsed, nsfwEnabled);
     return {
       character,
       target,
-      changes: buildPortraitFieldProposals(current, character, parsed.fieldEvidence, target),
+      changes: buildPortraitFieldProposals(
+        current,
+        character,
+        parsed.fieldEvidence,
+        nsfwEnabled ? undefined : 'public',
+      ),
       ...usage,
       modelId: model,
     };
   } catch (error) {
+    if (signal?.aborted) throw error;
     if (error instanceof Error && error.name === 'AbortError') {
       throw new Error('识图请求超时，请换用支持视觉的辅助模型后重试。');
     }
     throw error;
   } finally {
     clearTimeout(timeoutId);
+    signal?.removeEventListener('abort', abortFromCaller);
   }
 }

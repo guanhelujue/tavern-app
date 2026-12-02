@@ -123,11 +123,6 @@ function AppearanceOptionCard({ compact, index, isSelected, onSelect, appearance
           <ThemedText type="subtitle" style={{ color: palette.text }}>
             {appearance.name}
           </ThemedText>
-          <ThemedText type="small" style={{ color: palette.muted }}>
-            {isNocturne
-              ? '黑曜底色与香槟金细线，适合悬疑、都市与成熟叙事。'
-              : '棉纸质感与酒红索引，适合文学、古典与日常叙事。'}
-          </ThemedText>
           <View style={styles.paletteRow}>
             <View style={[styles.paletteLong, { backgroundColor: palette.accent }]} />
             <View style={[styles.paletteShort, { backgroundColor: palette.text }]} />

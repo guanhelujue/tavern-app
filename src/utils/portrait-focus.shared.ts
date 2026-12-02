@@ -15,12 +15,10 @@ export type PortraitContainerSize = {
   height: number;
 };
 
-// Full-body portrait generators usually place the eyes around the upper fifth
-// of the source. This is only a fallback; a native ML Kit or Web OpenCV
-// detection wins when available. Keeping this near the eyes also prevents
-// legacy cards (which do not have saved focus metadata) from showing the torso
-// while detection runs.
-const FALLBACK_EYE_POSITION = 0.2;
+// Default to top-anchored framing (0%) before face detection resolves so
+// character cards always show the head and upper body rather than clipping the
+// head into a torso-only crop.
+const FALLBACK_EYE_POSITION = 0;
 
 function finiteUnit(value: unknown) {
   return typeof value === 'number' && Number.isFinite(value)
@@ -81,7 +79,9 @@ export function getPortraitContentPosition(
   const overflowX = Math.max(0, renderedWidth - container.width);
   const overflowY = Math.max(0, renderedHeight - container.height);
   const targetX = container.width * 0.5;
-  const targetY = container.height * 0.5;
+  // Place eyes in the upper third of the frame so the top of the head and
+  // upper body stay cleanly visible inside character cards.
+  const targetY = container.height * 0.34;
   const renderedEyeX = focus.eyeX * renderedWidth;
   const renderedEyeY = focus.eyeY * renderedHeight;
   const positionX = overflowX > 0 ? (renderedEyeX - targetX) / overflowX : 0.5;

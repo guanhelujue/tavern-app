@@ -3,22 +3,25 @@ import * as Linking from 'expo-linking';
 import { useRef, useState } from 'react';
 import { ActivityIndicator, Platform, Pressable, StyleSheet, View } from 'react-native';
 
-import { AccordionSection } from '@/components/novel-create/AccordionSection';
+import { AccordionSection } from '@/components/ui/AccordionSection';
 import { ThemedText } from '@/components/themed-text';
 import { Spacing } from '@/constants/theme';
 import { useTheme } from '@/hooks/use-theme';
 import { APP_UPDATE_RELEASES_URL, APP_UPDATE_REPOSITORY_URL } from '@/config/app-update';
 import { checkForAppUpdate, getAppBuildVariant, type AppUpdateCheckResult } from '@/services/app-updates';
+import { AndroidUpdateCard } from './AndroidUpdateCard';
+import { getInstalledAndroidBuild } from '@/services/android-app-updater';
 import { MobileIcon } from '@/components/mobile/MobileUI';
 
-export function AppAboutPanel() {
+export function AppAboutPanel({ sectionNumber = '06' }: { sectionNumber?: string }) {
   const theme = useTheme();
   const [checking, setChecking] = useState(false);
   const [message, setMessage] = useState('');
   const [result, setResult] = useState<AppUpdateCheckResult | null>(null);
   const checkingRef = useRef(false);
-  const version = Constants.expoConfig?.version;
-  const build = (Platform.OS === 'ios' ? Constants.expoConfig?.ios?.buildNumber : Constants.expoConfig?.android?.versionCode) ?? '—';
+  const [installed] = useState(() => Platform.OS === 'android' ? getInstalledAndroidBuild() : null);
+  const version = installed?.version ?? Constants.expoConfig?.version;
+  const build = installed?.build ?? (Platform.OS === 'ios' ? Constants.expoConfig?.ios?.buildNumber : Constants.expoConfig?.android?.versionCode) ?? '—';
   const variant = getAppBuildVariant();
 
   async function check() {
@@ -45,9 +48,10 @@ export function AppAboutPanel() {
       <Pressable accessibilityRole="button" accessibilityState={{ disabled: checking || !version, busy: checking }} disabled={checking || !version} onPress={() => void check()} style={({ pressed }) => [styles.mobileCheckButton, { backgroundColor: theme.primary }, pressed && styles.pressed, (checking || !version) && styles.disabled]}>
         {checking ? <><ActivityIndicator color={theme.onPrimary} /><ThemedText type="smallBold" style={{ color: theme.onPrimary }}>正在检查…</ThemedText></> : <><MobileIcon name={{ ios: 'arrow.clockwise', android: 'refresh', web: 'refresh' }} size={20} color={theme.onPrimary} /><ThemedText type="smallBold" style={{ color: theme.onPrimary }}>检查更新</ThemedText></>}
       </Pressable>
-      {!version && <ThemedText type="small" themeColor="textSecondary">暂时无法读取当前版本，请先在 GitHub 查看发布信息。</ThemedText>}
+      {!version && <ThemedText type="small" themeColor="textSecondary">暂时无法读取当前版本。</ThemedText>}
       {message ? <ThemedText accessibilityRole="alert" type="small" style={{ color: theme.error }}>{message}</ThemedText> : null}
-      {result ? <View style={[styles.mobileResult, { backgroundColor: theme.primaryContainer, borderColor: theme.border }]}>
+      {Platform.OS === 'android' && <AndroidUpdateCard result={result} />}
+      {result && (Platform.OS !== 'android' || result.status !== 'update-available') ? <View style={[styles.mobileResult, { backgroundColor: theme.primaryContainer, borderColor: theme.border }]}>
         <ThemedText type="subtitle">{result.status === 'update-available' ? `发现新版本 ${result.latest.tagName}` : result.status === 'local-newer' ? `本地版本 v${version} 高于 GitHub 版本` : '已是最新正式版本'}</ThemedText>
         <ThemedText type="small" themeColor="textSecondary">{result.latest.name}{result.latest.publishedAt ? ` · ${new Date(result.latest.publishedAt).toLocaleDateString()}` : ''}</ThemedText>
         {result.status === 'update-available' ? <>
@@ -64,7 +68,7 @@ export function AppAboutPanel() {
     </View>;
   }
 
-  return <AccordionSection title="关于" sectionNumber="05" description="版本信息、GitHub 更新与应用下载" variant="settings">
+  return <AccordionSection title="关于" sectionNumber={sectionNumber} description="版本信息、GitHub 更新与应用下载" variant="settings">
     <View style={styles.copy}>
       <ThemedText type="subtitle">酒馆</ThemedText>
       <ThemedText type="small" themeColor="textSecondary">当前版本 {version ? `v${version}` : '未知'} · 构建 {build} · {variant === 'full' ? '完整版' : '标准版'}</ThemedText>
@@ -76,7 +80,7 @@ export function AppAboutPanel() {
       </Pressable>
       <Pressable accessibilityRole="link" onPress={() => void openUrl(APP_UPDATE_RELEASES_URL)} style={({ pressed }) => [styles.linkButton, pressed && styles.pressed]}><ThemedText type="smallBold" themeColor="primary">打开 GitHub Releases</ThemedText></Pressable>
     </View>
-    {!version && <ThemedText type="small" themeColor="textSecondary">暂时无法读取当前版本，请先在 GitHub 查看发布信息。</ThemedText>}
+    {!version && <ThemedText type="small" themeColor="textSecondary">暂时无法读取当前版本。</ThemedText>}
     {message ? <ThemedText accessibilityRole="alert" type="small" style={{ color: theme.error }}>{message}</ThemedText> : null}
     {result ? <View style={[styles.result, { borderColor: theme.border }]}>
       <ThemedText type="smallBold">{result.status === 'update-available' ? `发现新版本 ${result.latest.tagName}` : result.status === 'local-newer' ? `本地版本 v${version} 高于 GitHub 版本` : '已是最新正式版本'}</ThemedText>

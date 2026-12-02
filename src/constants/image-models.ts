@@ -36,7 +36,7 @@ export const LOCAL_IMAGE_MODEL_IDS = [
 
 export type LocalImageModelId = (typeof LOCAL_IMAGE_MODEL_IDS)[number];
 
-function isLocalImageModel(modelId?: string | null): modelId is LocalImageModelId {
+export function isLocalImageModel(modelId?: string | null): modelId is LocalImageModelId {
   return LOCAL_IMAGE_MODEL_IDS.includes(modelId?.trim() as LocalImageModelId);
 }
 
@@ -51,6 +51,16 @@ export type ImageProviderCatalogEntry = Omit<ImageProviderConfig, 'apiKey' | 'mo
 };
 
 export const IMAGE_PROVIDER_CATALOG: ImageProviderCatalogEntry[] = [
+  {
+    id: 'gemini',
+    name: 'Google Gemini 图像',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    defaultModel: 'gemini-nano-banana-2.1',
+    protocol: 'google-generate-content',
+    auth: 'x-goog-api-key',
+    logoMark: 'G',
+    accent: '#4285F4',
+  },
   {
     id: 'comfyui',
     name: '本地 ComfyUI',
@@ -89,10 +99,26 @@ export const IMAGE_MODEL_CATALOG: ImageModelCatalogEntry[] = [
     auth: 'none',
   },
   {
+    id: 'gemini-nano-banana-2.1',
+    providerId: 'gemini',
+    label: 'Gemini Nano Banana 2.1',
+    description: 'Gemini generateContent · 1K / 2K / 4K 原生生图',
+    protocol: 'google-generate-content',
+    auth: 'x-goog-api-key',
+  },
+  {
     id: 'gemini-3.1-flash-image',
     providerId: 'gemini',
     label: 'Gemini 3.1 Flash Image',
     description: 'Gemini generateContent · 支持直接生成图片',
+    protocol: 'google-generate-content',
+    auth: 'x-goog-api-key',
+  },
+  {
+    id: 'gemini-3-pro-image',
+    providerId: 'gemini',
+    label: 'Gemini 3 Pro Image',
+    description: 'Gemini generateContent · 高保真文字与复杂地图',
     protocol: 'google-generate-content',
     auth: 'x-goog-api-key',
   },
@@ -108,7 +134,7 @@ export const IMAGE_MODEL_CATALOG: ImageModelCatalogEntry[] = [
     id: 'gpt-image-2',
     providerId: 'openai-images',
     label: 'GPT Image 2',
-    description: 'OpenAI Images API · /v1/images/generations',
+    description: 'OpenAI Images · 生成与参考图编辑',
     protocol: 'openai-images',
     auth: 'bearer',
   },
@@ -116,7 +142,7 @@ export const IMAGE_MODEL_CATALOG: ImageModelCatalogEntry[] = [
     id: 'gpt-image-1.5',
     providerId: 'openai-images',
     label: 'GPT Image 1.5',
-    description: 'OpenAI Images API · /v1/images/generations',
+    description: 'OpenAI Images · 生成与参考图编辑',
     protocol: 'openai-images',
     auth: 'bearer',
   },
@@ -124,6 +150,10 @@ export const IMAGE_MODEL_CATALOG: ImageModelCatalogEntry[] = [
 
 export const defaultImageGenerationSettings: ImageGenerationSettings = {
   providerId: 'comfyui',
+  publicProviderId: 'comfyui',
+  publicModelId: DEFAULT_IMAGE_MODEL,
+  privateProviderId: 'comfyui',
+  privateModelId: 'moss-image',
   providers: {
     comfyui: {
       id: 'comfyui',
@@ -164,6 +194,10 @@ export function createImageProvider(
 export function normalizeImageGenerationSettings(
   settings?: {
     providerId?: string;
+    publicProviderId?: string;
+    publicModelId?: string;
+    privateProviderId?: string;
+    privateModelId?: string;
     providers?: Record<string, Partial<ImageProviderConfig>>;
     /** Legacy single-provider fields kept for migration. */
     modelId?: string;
@@ -221,9 +255,32 @@ export function normalizeImageGenerationSettings(
     ? legacyProviderId
     : Object.keys(providers)[0] ?? '';
 
+  const globalProvider = providers[providerId];
+  const resolveScene = (sceneProviderValue: unknown, sceneModelValue: unknown) => {
+    const requestedProviderId = typeof sceneProviderValue === 'string' ? sceneProviderValue.trim() : '';
+    const requestedModelId = typeof sceneModelValue === 'string' ? sceneModelValue.trim() : '';
+    // A missing provider and its model must fall back as a pair; never retain a
+    // model from a deleted provider and silently send it to another endpoint.
+    const sceneProvider = requestedProviderId ? providers[requestedProviderId] : undefined;
+    if (requestedProviderId && sceneProvider) {
+      return {
+        providerId: requestedProviderId,
+        modelId: requestedModelId || sceneProvider.modelId,
+      };
+    }
+    return { providerId, modelId: globalProvider?.modelId ?? '' };
+  };
+  const publicScene = resolveScene(settings?.publicProviderId, settings?.publicModelId);
+  const privateScene = resolveScene(settings?.privateProviderId, settings?.privateModelId);
   return {
     providerId,
     providers,
+    ...(providerId || Object.keys(providers).length ? {
+      publicProviderId: publicScene.providerId,
+      publicModelId: publicScene.modelId,
+      privateProviderId: privateScene.providerId,
+      privateModelId: privateScene.modelId,
+    } : {}),
   };
 }
 
@@ -236,4 +293,22 @@ export function getImageModelOptions(provider?: Pick<ImageProviderConfig, 'proto
 export function imageModelCatalogEntry(modelId?: string | null) {
   const id = modelId?.trim() ?? '';
   return IMAGE_MODEL_CATALOG.find((model) => model.id === id);
+}
+
+export function preferredImageProvider({ providers, providerId }: ImageGenerationSettings) {
+  const active = providers[providerId];
+  if (active?.baseUrl.trim() && active.modelId.trim()) return active;
+  return Object.values(providers).find((provider) => provider.baseUrl.trim() && provider.modelId.trim());
+}
+
+export function resolveImageModelProtocol(
+  protocol: ImageProviderConfig['protocol'], modelId: string, baseUrl = '',
+): Exclude<ImageProviderProtocol, 'auto'> {
+  if (protocol && protocol !== 'auto') return protocol;
+  const preset = imageModelCatalogEntry(modelId)?.protocol;
+  if (preset && preset !== 'auto') return preset;
+  if (/^https?:\/\/generativelanguage\.googleapis\.com(?::\d+)?(?:\/|$)/i.test(baseUrl.trim())) {
+    return 'google-generate-content';
+  }
+  return 'openai-compatible';
 }

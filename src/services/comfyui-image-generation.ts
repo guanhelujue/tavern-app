@@ -5,8 +5,10 @@ import type {
   ImageGenerationMode,
   ImageGenerationOptions,
 } from '../types/image-generation';
+import { computeFaceCropBox, type FaceCropBox } from '../utils/character-card-portraits';
 import { asRecord } from '../utils/helpers';
 import { readNovelImageAsInlineData } from '../utils/novel-images';
+import { base64ToBytes, bytesToBase64 } from '../utils/base64';
 import { ensureLocalComfyReady } from './local-comfy-launcher';
 import { traceImageRequest, withImageRequestTrace, type ImageTraceSettings } from './image-request-trace';
 
@@ -36,10 +38,45 @@ function imageSize(width = 768, height = 1024) {
 const tiledVae = { tile_size: 512, overlap: 64, temporal_size: 64, temporal_overlap: 8 };
 const negativeDefault = 'bad anatomy, extra fingers, watermark, text, logo, collage, panel border';
 
+/** Split a single basemap so each quadrant sees neighboring terrain while being enlarged. */
+function addAtlasUpscale(graph: ComfyWorkflow, width: number, height: number, scale = 4) {
+  graph['30'] = { class_type: 'UpscaleModelLoader', inputs: { model_name: '4xNomos8k_atd_jpg.safetensors' } };
+  graph['31'] = { class_type: 'EmptyImage', inputs: { width: width * 4, height: height * 4, batch_size: 1, color: 0 } };
+  const halfWidth = width / 2;
+  const halfHeight = height / 2;
+  const margin = 32;
+  let canvas = '31';
+  for (let index = 0; index < 4; index++) {
+    const x = (index % 2) * halfWidth;
+    const y = Math.floor(index / 2) * halfHeight;
+    const left = x ? margin : 0;
+    const top = y ? margin : 0;
+    const first = 32 + index * 4;
+    graph[first] = { class_type: 'ImageCrop', inputs: {
+      image: ['9', 0], x: x - left, y: y - top, width: halfWidth + margin, height: halfHeight + margin,
+    } };
+    graph[first + 1] = { class_type: 'ImageUpscaleWithModel', inputs: { image: [String(first), 0], upscale_model: ['30', 0] } };
+    graph[first + 2] = { class_type: 'ImageCrop', inputs: {
+      image: [String(first + 1), 0], x: left * 4, y: top * 4, width: halfWidth * 4, height: halfHeight * 4,
+    } };
+    graph[first + 3] = { class_type: 'ImageCompositeMasked', inputs: {
+      destination: [canvas, 0], source: [String(first + 2), 0], x: x * 4, y: y * 4, resize_source: false,
+    } };
+    canvas = String(first + 3);
+  }
+  if (scale === 2) {
+    graph['50'] = { class_type: 'ImageScale', inputs: {
+      image: [canvas, 0], upscale_method: 'lanczos', width: width * 2, height: height * 2, crop: 'disabled',
+    } };
+    return '50';
+  }
+  return canvas;
+}
+
 /** Build one versioned local workflow; callers never need ComfyUI node IDs. */
 export function buildComfyImageWorkflow({
   model, prompt, negativePrompt = negativeDefault, width: requestedWidth, height: requestedHeight,
-  seed = Math.floor(Math.random() * 2 ** 48), referenceNames = [], denoise, steps,
+  seed = Math.floor(Math.random() * 2 ** 48), referenceNames = [], referenceFaceCropBox, denoise, steps, atlasTiled4k = false, atlasUpscale,
 }: {
   model: LocalImageModelId;
   prompt: string;
@@ -48,15 +85,36 @@ export function buildComfyImageWorkflow({
   height?: number;
   seed?: number;
   referenceNames?: string[];
+  /** Optional head-and-neck pixel crop applied to reference 1 on Qwen Image 2.1. */
+  referenceFaceCropBox?: FaceCropBox;
   denoise?: number;
   steps?: number;
+  atlasTiled4k?: boolean;
+  /** Render within the normal latent budget, then enlarge an atlas to 2x or 4x. */
+  atlasUpscale?: 2 | 4;
 }): { graph: ComfyWorkflow; width: number; height: number; mode: ImageGenerationMode; seed: number } {
-  const { width, height } = imageSize(requestedWidth, requestedHeight);
+  if (atlasUpscale !== undefined && atlasUpscale !== 2 && atlasUpscale !== 4) {
+    throw new Error('舆图放大倍率只能是 2 或 4。');
+  }
+  if (atlasTiled4k && (!requestedWidth || !requestedHeight || Math.max(requestedWidth, requestedHeight) !== 4096)) {
+    throw new Error('四分区 4K 地图的长边须为 4096 像素。');
+  }
+  if (atlasTiled4k && atlasUpscale !== undefined && atlasUpscale !== 4) {
+    throw new Error('四分区 4K 地图只能使用 4 倍放大。');
+  }
+  const upscale = atlasTiled4k ? 4 : atlasUpscale ?? 1;
+  if (upscale > 1 && (!requestedWidth || !requestedHeight
+    || requestedWidth % upscale !== 0 || requestedHeight % upscale !== 0)) {
+    throw new Error('舆图目标尺寸必须能被放大倍率整除。');
+  }
+  const { width, height } = upscale > 1
+    ? imageSize(requestedWidth! / upscale, requestedHeight! / upscale)
+    : imageSize(requestedWidth, requestedHeight);
   const mode = referenceNames.length ? 'image-to-image' : 'text-to-image';
   if (!Number.isSafeInteger(seed) || seed < 0) throw new Error('随机种子须为非负安全整数。');
   if (referenceNames.length > (model === 'qwen-image-2.1' ? 4 : 1)) {
     throw new Error(model === 'qwen-image-2.1'
-      ? '当前 12GB 工作流每幕最多使用四张角色参考图，请拆分镜头。'
+      ? '当前 12GB 工作流每次请求最多使用四张角色参考图，请拆分请求。'
       : 'MOSS 和 Z-Image 当前只支持单张原图重绘；多角色参考请选择 Qwen Image 2.1。');
   }
   if (denoise !== undefined && (!Number.isFinite(denoise) || denoise <= 0 || denoise > 1)) {
@@ -98,7 +156,21 @@ export function buildComfyImageWorkflow({
     const loadId = String(11 + index * 2);
     const fitId = String(12 + index * 2);
     graph[loadId] = node('LoadImage', { image: name });
-    graph[fitId] = node('TavernFitReference', { image: [loadId, 0], width, height });
+    let fitSource: [string, number] = [loadId, 0];
+    // Only reference-conditioning models (Qwen 2.1) can freely recompose a full-body shot
+    // from a head-only reference; VAE img2img models (MOSS / Z-Image) require full-frame pixels.
+    if (isQwen && index === 0 && referenceFaceCropBox) {
+      const cropId = '21';
+      graph[cropId] = node('ImageCrop', {
+        image: [loadId, 0],
+        x: referenceFaceCropBox.x,
+        y: referenceFaceCropBox.y,
+        width: referenceFaceCropBox.width,
+        height: referenceFaceCropBox.height,
+      });
+      fitSource = [cropId, 0];
+    }
+    graph[fitId] = node('TavernFitReference', { image: fitSource, width, height });
     if (isQwen) graph['4'].inputs[`images.image_${index + 1}`] = [fitId, 0];
   }
   let latent: [string, number];
@@ -118,20 +190,32 @@ export function buildComfyImageWorkflow({
     denoise: isQwen || !referenceNames.length ? 1 : denoise ?? (isMoss ? 0.55 : 0.75),
   });
   graph['9'] = node('VAEDecodeTiled', { samples: ['8', 0], vae: ['3', 0], ...tiledVae });
-  graph['90'] = node('SaveImage', { images: ['9', 0], filename_prefix: `Tavern/Images/${model}/${mode}` });
-  return { graph, width, height, mode, seed };
+  const output = upscale > 1 ? addAtlasUpscale(graph, width, height, upscale) : '9';
+  graph['90'] = node('SaveImage', { images: [output, 0], filename_prefix: `Tavern/Images/${model}/${mode}` });
+  return { graph, width: width * upscale, height: height * upscale, mode, seed };
 }
 
 export function comfyRoot(baseUrl: string) {
-  const root = baseUrl.trim().replace(/[?#].*$/, '').replace(/\/+$/, '').replace(/\/(?:prompt|history|view|upload\/image)$/, '');
-  if (!/^https?:\/\//i.test(root)) throw new Error('请填写 ComfyUI 的 HTTP 地址，例如 http://127.0.0.1:8188。');
+  const root = baseUrl.trim().replace(/[?#].*$/, '').replace(/\/+$/, '').replace(/\/(?:system_stats|prompt|history|view|upload\/image)$/, '');
+  let parsed: URL;
+  try { parsed = new URL(root); } catch { throw new Error('请填写有效的 ComfyUI HTTP 地址，例如 http://192.168.1.20:8188。'); }
+  if (!/^https?:$/i.test(parsed.protocol) || !parsed.hostname) {
+    throw new Error('请填写有效的 ComfyUI HTTP 地址，例如 http://192.168.1.20:8188。');
+  }
+  if (typeof navigator !== 'undefined' && navigator.product === 'ReactNative') {
+    const hostname = parsed.hostname.toLowerCase();
+    if (hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]' || hostname === '::1') {
+      throw new Error('手机端不能访问电脑的环回地址，请把 ComfyUI 地址改成电脑局域网 IP，例如 http://192.168.1.20:8188。');
+    }
+  }
   return root;
 }
 
-function headers(settings: ComfyApiSettings): Record<string, string> {
+export function comfyRequestHeaders(settings: ComfyApiSettings): Record<string, string> {
   const key = settings.apiKey?.trim();
   if (!key || settings.auth === 'none') return {};
-  return settings.auth === 'x-api-key' ? { 'x-api-key': key } : { Authorization: `Bearer ${key}` };
+  if (settings.auth === 'x-api-key' || settings.auth === 'x-goog-api-key') return { [settings.auth]: key };
+  return { Authorization: `Bearer ${key}` };
 }
 
 function aborted() { const error = new Error('图像任务已停止等待；已提交的 ComfyUI 任务可稍后恢复。'); error.name = 'AbortError'; return error; }
@@ -144,7 +228,7 @@ async function jsonRequest(base: string, path: string, settings: ComfyApiSetting
       if (signal?.aborted) throw aborted();
       const response = await fetchImpl(`${base}${path}`, {
         method: payload === undefined ? 'GET' : 'POST',
-        headers: { ...headers(settings), ...(payload === undefined ? {} : { 'Content-Type': 'application/json' }) },
+        headers: { ...comfyRequestHeaders(settings), ...(payload === undefined ? {} : { 'Content-Type': 'application/json' }) },
         signal, ...(payload === undefined ? {} : { body: JSON.stringify(payload) }),
       });
       report(response.status);
@@ -158,7 +242,10 @@ async function jsonRequest(base: string, path: string, settings: ComfyApiSetting
       if (!response.ok) {
         const details = asRecord(data.error);
         const nodeErrors = asRecord(data.node_errors);
-        const hint = Object.keys(nodeErrors).length ? '请检查本地模型文件及 TavernFitReference/TavernComicPage 节点是否已安装。' : '';
+        const firstNode = asRecord(Object.values(nodeErrors)[0]);
+        const firstError = asRecord(Array.isArray(firstNode.errors) ? firstNode.errors[0] : undefined);
+        const hint = firstError.details || firstError.message
+          ? ` ${String(firstNode.class_type || '工作流节点')}：${String(firstError.details || firstError.message).slice(0, 350)}` : '';
         throw new Error(`ComfyUI 请求失败：${String(details.message || data.error || response.status)}。${hint}`);
       }
       return data;
@@ -174,11 +261,66 @@ function delay(ms: number, signal?: AbortSignal) {
   });
 }
 
-export async function uploadComfyImage(uri: string, settings: ComfyApiSettings, fetchImpl: typeof fetch = globalThis.fetch, signal?: AbortSignal) {
-  const inline = await readNovelImageAsInlineData(uri);
+function readImageDimensionsFromBytes(bytes: Uint8Array): { width: number; height: number } | undefined {
+  if (bytes.length < 24) return undefined;
+  // PNG: 8-byte signature + IHDR chunk (width @ 16..19, height @ 20..23)
+  if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+    const width = (bytes[16] << 24) | (bytes[17] << 16) | (bytes[18] << 8) | bytes[19];
+    const height = (bytes[20] << 24) | (bytes[21] << 16) | (bytes[22] << 8) | bytes[23];
+    if (width > 0 && height > 0) return { width, height };
+  }
+  // JPEG: SOF0..SOF3 markers
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) {
+    let offset = 2;
+    while (offset + 8 < bytes.length) {
+      if (bytes[offset] !== 0xff) break;
+      const marker = bytes[offset + 1];
+      const length = (bytes[offset + 2] << 8) | bytes[offset + 3];
+      if (marker >= 0xc0 && marker <= 0xc3) {
+        const height = (bytes[offset + 5] << 8) | bytes[offset + 6];
+        const width = (bytes[offset + 7] << 8) | bytes[offset + 8];
+        if (width > 0 && height > 0) return { width, height };
+      }
+      if (length < 2 || marker === 0xda || marker === 0xd9) break;
+      offset += 2 + length;
+    }
+  }
+  // WebP: RIFF....WEBP + VP8 / VP8L / VP8X
+  if (
+    bytes.length >= 30 &&
+    bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+    bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50
+  ) {
+    const chunk = String.fromCharCode(bytes[12], bytes[13], bytes[14], bytes[15]);
+    if (chunk === 'VP8X') {
+      const width = 1 + (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16));
+      const height = 1 + (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16));
+      if (width > 0 && height > 0) return { width, height };
+    } else if (chunk === 'VP8 ' && bytes[23] === 0x9d && bytes[24] === 0x01 && bytes[25] === 0x2a) {
+      const width = (bytes[26] | (bytes[27] << 8)) & 0x3fff;
+      const height = (bytes[28] | (bytes[29] << 8)) & 0x3fff;
+      if (width > 0 && height > 0) return { width, height };
+    } else if (chunk === 'VP8L' && bytes[20] === 0x2f) {
+      const bits = bytes[21] | (bytes[22] << 8) | (bytes[23] << 16) | (bytes[24] << 24);
+      const width = (bits & 0x3fff) + 1;
+      const height = ((bits >> 14) & 0x3fff) + 1;
+      if (width > 0 && height > 0) return { width, height };
+    }
+  }
+  return undefined;
+}
+
+async function uploadComfyImageWithMeta(
+  uri: string,
+  settings: ComfyApiSettings,
+  fetchImpl: typeof fetch = globalThis.fetch,
+  signal?: AbortSignal,
+): Promise<{ name: string; dimensions?: { width: number; height: number } }> {
+  const inline = await readNovelImageAsInlineData(uri, signal);
   if (signal?.aborted) throw aborted();
   if (!/^image\/[a-z0-9.+-]+$/i.test(inline.mimeType)) throw new Error('参考文件须为图片。');
-  const decoded = atob(inline.base64);
+  const decoded = base64ToBytes(inline.base64);
+  const dimensions = readImageDimensionsFromBytes(decoded);
   const boundary = `tavern-${Date.now()}-${Math.random().toString(36).slice(2)}`;
   // Every header character is ASCII (the filename is fixed and MIME is validated).
   const encodeHeader = (value: string) => Uint8Array.from(value, (char) => char.charCodeAt(0));
@@ -186,22 +328,30 @@ export async function uploadComfyImage(uri: string, settings: ComfyApiSettings, 
   const tail = encodeHeader(`\r\n--${boundary}--\r\n`);
   const body = new Uint8Array(head.length + decoded.length + tail.length);
   body.set(head);
-  for (let index = 0; index < decoded.length; index += 1) body[head.length + index] = decoded.charCodeAt(index);
+  body.set(decoded, head.length);
   body.set(tail, head.length + decoded.length);
   const url = `${comfyRoot(settings.baseUrl)}/upload/image`;
-  return traceImageRequest(settings.debugTrace, { label: '上传参考图', url, method: 'POST',
+  const name = await traceImageRequest(settings.debugTrace, { label: '上传参考图', url, method: 'POST',
     body: { contentType: 'multipart/form-data', filename: 'tavern-reference.png', mimeType: inline.mimeType, bytes: decoded.length } }, async (report) => {
       const response = await fetchImpl(url, {
-        method: 'POST', headers: { ...headers(settings), 'Content-Type': `multipart/form-data; boundary=${boundary}` },
+        method: 'POST', headers: { ...comfyRequestHeaders(settings), 'Content-Type': `multipart/form-data; boundary=${boundary}` },
         body: body.buffer, signal,
       });
       report(response.status);
-      const data = asRecord(await response.json());
-      report(response.status, data);
+      const raw = await response.text();
+      let data: Record<string, unknown> = {};
+      try { data = raw ? asRecord(JSON.parse(raw)) : {}; } catch { data = {}; }
+      report(response.status, Object.keys(data).length ? data : raw);
       if (!response.ok || typeof data.name !== 'string') throw new Error(`参考图上传失败（HTTP ${response.status}）。`);
       const subfolder = typeof data.subfolder === 'string' ? data.subfolder : '';
       return subfolder ? `${subfolder}/${data.name}` : data.name;
     });
+  return { name, dimensions };
+}
+
+export async function uploadComfyImage(uri: string, settings: ComfyApiSettings, fetchImpl: typeof fetch = globalThis.fetch, signal?: AbortSignal) {
+  const { name } = await uploadComfyImageWithMeta(uri, settings, fetchImpl, signal);
+  return name;
 }
 
 export function comfyOutputUrl(baseUrl: string, output: ComfyImageOutput) {
@@ -246,9 +396,18 @@ async function executeComfyWorkflowRequest({ apiSettings, graph, resumePromptId,
   const deadline = Date.now() + timeoutMs;
   let polls = 0;
   let missingResumeChecks = 0;
+  let consecutivePollErrors = 0;
   while (Date.now() < deadline) {
     if (signal?.aborted) throw aborted();
-    const history = await jsonRequest(base, `/history/${encodeURIComponent(promptId)}`, apiSettings, fetchImpl, signal);
+    let history: Record<string, unknown>;
+    try {
+      history = await jsonRequest(base, `/history/${encodeURIComponent(promptId)}`, apiSettings, fetchImpl, signal);
+      consecutivePollErrors = 0;
+    } catch (pollError) {
+      if (signal?.aborted || ++consecutivePollErrors >= 4) throw pollError;
+      await delay(pollIntervalMs, signal);
+      continue;
+    }
     const item = asRecord(history[promptId]);
     const status = asRecord(item.status);
     if (status.status_str === 'error') {
@@ -267,16 +426,12 @@ async function executeComfyWorkflowRequest({ apiSettings, graph, resumePromptId,
       onProgress?.({ phase: 'saving', promptId, message: '下载生成图片' });
       const source = await traceImageRequest(apiSettings.debugTrace,
         { label: '下载生成图片', url: comfyOutputUrl(base, output) }, async (report) => {
-          const response = await fetchImpl(comfyOutputUrl(base, output), { headers: headers(apiSettings), signal });
+          const response = await fetchImpl(comfyOutputUrl(base, output), { headers: comfyRequestHeaders(apiSettings), signal });
           report(response.status);
           if (!response.ok) throw new Error(`生成图片下载失败（HTTP ${response.status}），可恢复此任务重试下载。`);
           const bytes = new Uint8Array(await response.arrayBuffer());
           report(response.status, { ...output, bytes: bytes.length, mimeType: response.headers.get('content-type') });
-          const chunks: string[] = [];
-          for (let offset = 0; offset < bytes.length; offset += 8192) {
-            chunks.push(String.fromCharCode(...bytes.subarray(offset, offset + 8192)));
-          }
-          return { base64: btoa(chunks.join('')), mimeType: response.headers.get('content-type')?.split(';')[0] || 'image/png' };
+          return { base64: bytesToBase64(bytes), mimeType: response.headers.get('content-type')?.split(';')[0] || 'image/png' };
         });
       return { source, promptId, output };
     }
@@ -288,7 +443,15 @@ async function executeComfyWorkflowRequest({ apiSettings, graph, resumePromptId,
       throw error;
     }
     if (polls++ % 3 === 0) {
-      const queue = await jsonRequest(base, '/queue', apiSettings, fetchImpl, signal);
+      let queue: Record<string, unknown>;
+      try {
+        queue = await jsonRequest(base, '/queue', apiSettings, fetchImpl, signal);
+        consecutivePollErrors = 0;
+      } catch (pollError) {
+        if (signal?.aborted || ++consecutivePollErrors >= 4) throw pollError;
+        await delay(pollIntervalMs, signal);
+        continue;
+      }
       const running = Array.isArray(queue.queue_running) && queue.queue_running.some((job) => Array.isArray(job) && job[1] === promptId);
       const queued = Array.isArray(queue.queue_pending) && queue.queue_pending.some((job) => Array.isArray(job) && job[1] === promptId);
       if (resumePromptId && !Object.keys(item).length && !running && !queued) {
@@ -311,25 +474,38 @@ export function generateComfyImage(options: Parameters<typeof generateComfyImage
 }
 
 async function generateComfyImageRequest({ apiSettings, model, prompt, fetchImpl = globalThis.fetch, signal,
-  referenceImageUri, referenceImageUris, width, height, negativePrompt, seed, denoise, steps,
+  referenceImageUri, referenceImageUris, referenceFaceCrop, width, height, negativePrompt, seed, denoise, steps, atlasTiled4k, atlasUpscale,
   resumePromptId, onSubmitted, onProgress,
 }: ImageGenerationOptions & {
   apiSettings: ComfyApiSettings;
   model: LocalImageModelId;
   prompt: string;
+  atlasUpscale?: 2 | 4;
   fetchImpl?: typeof fetch;
   signal?: AbortSignal;
 }) {
   const uris = [...new Set([referenceImageUri, ...(referenceImageUris ?? [])].filter((uri): uri is string => Boolean(uri?.trim())).map((uri) => uri.trim()))];
   // Validate before uploading. A resumed job needs no reference-image re-upload.
-  const preview = buildComfyImageWorkflow({ model, prompt, width, height, negativePrompt, seed, denoise, steps, referenceNames: uris.map((_, index) => `reference-${index}.png`) });
-  await ensureLocalComfyReady({ baseUrl: apiSettings.baseUrl, headers: headers(apiSettings), fetchImpl, signal, onProgress, debugTrace: apiSettings.debugTrace });
+  const preview = buildComfyImageWorkflow({ model, prompt, width, height, negativePrompt, seed, denoise, steps, atlasTiled4k, atlasUpscale, referenceNames: uris.map((_, index) => `reference-${index}.png`) });
+  await ensureLocalComfyReady({ baseUrl: apiSettings.baseUrl, headers: comfyRequestHeaders(apiSettings), fetchImpl, signal, onProgress, debugTrace: apiSettings.debugTrace });
   let graph = preview.graph;
   if (!resumePromptId && uris.length) {
     onProgress?.({ phase: 'uploading', message: '上传角色原图' });
-    const names: string[] = [];
-    for (const uri of uris) names.push(await uploadComfyImage(uri, apiSettings, fetchImpl, signal));
-    graph = buildComfyImageWorkflow({ model, prompt, width, height, negativePrompt, seed: preview.seed, denoise, steps, referenceNames: names }).graph;
+    const uploaded: { name: string; dimensions?: { width: number; height: number } }[] = [];
+    for (const uri of uris) uploaded.push(await uploadComfyImageWithMeta(uri, apiSettings, fetchImpl, signal));
+    const firstDims = uploaded[0]?.dimensions;
+    const referenceFaceCropBox = referenceFaceCrop && model === 'qwen-image-2.1' && firstDims
+      ? computeFaceCropBox(
+          firstDims.width,
+          firstDims.height,
+          typeof referenceFaceCrop === 'object' ? referenceFaceCrop : undefined,
+        )
+      : undefined;
+    graph = buildComfyImageWorkflow({
+      model, prompt, width, height, negativePrompt, seed: preview.seed, denoise, steps, atlasTiled4k, atlasUpscale,
+      referenceNames: uploaded.map((item) => item.name),
+      referenceFaceCropBox,
+    }).graph;
   }
   const result = await executeComfyWorkflow({ apiSettings, graph, resumePromptId, fetchImpl, signal, onSubmitted, onProgress });
   return { ...result, width: preview.width, height: preview.height, seed: preview.seed, mode: preview.mode };

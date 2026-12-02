@@ -15,9 +15,9 @@ const MODE_INSTRUCTIONS: Record<ChapterRewriteMode, string> = {
 };
 
 /** Produces a reviewable candidate only. Adoption is a separate, version-checked action. */
-export async function requestChapterRewrite({ novel, chapter, apiSettings, instruction, mode, writingExtensions }: {
+export async function requestChapterRewrite({ novel, chapter, apiSettings, instruction, mode, writingExtensions, signal }: {
   novel: Novel; chapter: NovelChapter; apiSettings: ApiSettings;
-  instruction: string; mode: ChapterRewriteMode; writingExtensions?: Partial<ContentStyleSettings>;
+  instruction: string; mode: ChapterRewriteMode; writingExtensions?: Partial<ContentStyleSettings>; signal?: AbortSignal;
 }): Promise<string> {
   if (!chapter.content.trim() || (chapter.contentStatus && chapter.contentStatus !== 'loaded')) {
     throw new Error('请先加载并保存本章正文，再生成修改候选。');
@@ -32,6 +32,7 @@ export async function requestChapterRewrite({ novel, chapter, apiSettings, instr
   const result = await requestPlainCompletion({
     apiSettings,
     purpose: 'chapter-rewrite-candidate',
+    signal,
     messages: [
       { role: 'system', content: [
         `【小说主提示词】\n${resolveNovelSystemPrompt(novel.systemPrompt)}`,

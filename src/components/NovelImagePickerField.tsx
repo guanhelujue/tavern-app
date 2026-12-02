@@ -1,14 +1,11 @@
 import { Image } from 'expo-image';
 import { useState } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
-import Slider from '@react-native-community/slider';
 
 import { ThemedText } from '@/components/themed-text';
 import { Spacing } from '@/constants/theme';
 import { useTheme } from '@/hooks/use-theme';
 import {
-  MAX_CHAT_BACKGROUND_OPACITY,
-  MIN_CHAT_BACKGROUND_OPACITY,
   pickNovelImage,
   resolveNovelImageUri,
 } from '@/utils/novel-images';
@@ -17,11 +14,9 @@ import { showAppAlert } from '@/utils/app-alert';
 type NovelImagePickerFieldProps = {
   label: string;
   hint: string;
-  kind: 'cover' | 'background';
+  kind: 'cover';
   uri?: string;
   onChangeUri: (uri: string | undefined) => void;
-  opacity?: number;
-  onChangeOpacity?: (opacity: number) => void;
 };
 
 export function NovelImagePickerField({
@@ -30,12 +25,9 @@ export function NovelImagePickerField({
   kind,
   uri,
   onChangeUri,
-  opacity,
-  onChangeOpacity,
 }: NovelImagePickerFieldProps) {
   const theme = useTheme();
   const [isPicking, setIsPicking] = useState(false);
-  const showOpacity = kind === 'background' && typeof opacity === 'number' && onChangeOpacity;
 
   async function handlePick() {
     if (isPicking) {
@@ -69,7 +61,7 @@ export function NovelImagePickerField({
         onPress={handlePick}
         style={({ pressed }) => [
           styles.picker,
-          kind === 'cover' ? styles.coverPicker : styles.backgroundPicker,
+          styles.coverPicker,
           {
             borderColor: theme.border,
             backgroundColor: pressed ? theme.backgroundSelected : theme.backgroundElement,
@@ -78,8 +70,8 @@ export function NovelImagePickerField({
         {uri ? (
           <Image
             source={{ uri: resolveNovelImageUri(uri) ?? uri }}
-            style={[styles.preview, showOpacity ? { opacity } : null]}
-            contentFit={kind === 'background' ? 'contain' : 'cover'}
+            style={styles.preview}
+            contentFit="cover"
             contentPosition="center"
           />
         ) : (
@@ -99,29 +91,7 @@ export function NovelImagePickerField({
         </Pressable>
       ) : null}
 
-      {showOpacity ? (
-        <View style={styles.opacityBlock}>
-          <View style={styles.opacityHeader}>
-            <ThemedText type="smallBold">背景不透明度</ThemedText>
-            <ThemedText type="code" themeColor="textMuted">
-              {Math.round(opacity * 100)}%
-            </ThemedText>
-          </View>
-          <Slider
-            value={opacity}
-            minimumValue={MIN_CHAT_BACKGROUND_OPACITY}
-            maximumValue={MAX_CHAT_BACKGROUND_OPACITY}
-            step={0.01}
-            onValueChange={onChangeOpacity}
-            minimumTrackTintColor={theme.accent}
-            maximumTrackTintColor={theme.border}
-            thumbTintColor={theme.accent}
-          />
-          <ThemedText type="small" themeColor="textMuted">
-            数值越低，背景越淡，对话文字越易读
-          </ThemedText>
-        </View>
-      ) : null}
+
     </View>
   );
 }

@@ -1,137 +1,130 @@
-import { describe, expect, it, vi } from 'vitest';
-
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { requestCompletionWithUsage } from '../../services/llm';
 import type { ApiSettings } from '../../types/tavern';
-import { buildBlueprintSystemPrompt, generateBlueprintProposals, normalizeBlueprintProposals } from './blueprint-generator';
+import { buildBlueprintSystemPrompt, generateBlueprintProposals, normalizeBlueprintProposals, splitRawMainlines } from './blueprint-generator';
 
 vi.mock('../../services/llm', () => ({ requestCompletionWithUsage: vi.fn() }));
-
 const apiSettings: ApiSettings = {
-  baseUrl: 'https://example.invalid', apiKey: 'test-key', model: 'test-model',
-  temperature: 0.8, maxTokens: 4000, contextWindowMessages: 20,
-  streamingEnabled: false, requestTimeoutMs: 30_000, requestRetryCount: 0,
+  baseUrl: 'https://example.invalid', apiKey: 'test-key', model: 'selected-creation-model',
+  temperature: 0.2, maxTokens: 4000, contextWindowMessages: 20,
+  streamingEnabled: true, thinkingDisabled: false, requestTimeoutMs: 30000, requestRetryCount: 0,
   debugPromptInspectorEnabled: false, replyLengthPreset: 'normal', continuationOnTruncation: false,
 };
+const request = vi.mocked(requestCompletionWithUsage);
+const generate = () => generateBlueprintProposals({ apiSettings, seed: '主角寻找失散的亲人', maxTokens: 4000 });
+beforeEach(() => { request.mockReset(); });
 
-const longBlueprint = {
-  title: '潮汐失语症', premise: '每次退潮，全城都会忘记一个人。',
-  protagonist: { identity: '档案员', desire: '保存妹妹存在过的证据', obstacle: '记忆规则会反噬记录者' },
-  setting: '记忆随潮汐消退的海港城。', stakes: '主角也会失去最重要的记忆。',
-  opening: '妹妹的户籍在主角眼前变成白纸。', direction: '从私人拯救走向全城记忆权的争夺。',
-  tone: '潮湿、克制', constraints: [],
-  longForm: {
-    engine: '每次潮汐都会抹除不同群体的记忆，而保存记忆会改变城市权力和人物关系。',
-    arcs: ['保存妹妹并发现潮汐规则的代价', '争夺档案权并引发城市阵营分裂', '决定谁有权定义全城的共同记忆'],
-    openThreads: ['妹妹消失的真正原因', '旧档案馆被封存的实验记录', '主角童年记忆被谁改写'],
-  },
-};
-
-describe('normalizeBlueprintProposals', () => {
-  it('rejects a one-shot demo premise without a renewable long-form engine', () => {
-    const proposals = normalizeBlueprintProposals({
-      blueprints: [{
-        title: '最后一班电车',
-        premise: '末班电车上的乘客发现司机已经死去。',
-        protagonist: {
-          identity: '夜班护士',
-          desire: '让电车安全停下',
-          obstacle: '列车无法减速，乘客互相猜疑',
-        },
-        setting: '封闭的夜间电车。',
-        stakes: '所有乘客会死亡。',
-        opening: '主角敲开驾驶室，发现司机已经死亡。',
-        direction: '查明真相并让列车停下。',
-        tone: '悬疑紧张',
-        constraints: [],
-      }],
-    });
-
-    expect(proposals).toEqual([]);
+describe('mainline proposals', () => {
+  it('accepts a short mainline without inventing other planning fields', () => {
+    const [proposal] = normalizeBlueprintProposals({ mainlines: [' 主角寻找失散的亲人。 '] });
+    expect(proposal.premise).toBe('主角寻找失散的亲人。');
+    expect(proposal).toMatchObject({ title: '', setting: '', protagonist: { identity: '', desire: '', obstacle: '' }, longForm: { engine: '', arcs: [], openThreads: [] } });
   });
 
-  it('accepts a proposal with a renewable engine, three arcs, and three open threads', () => {
-    const proposals = normalizeBlueprintProposals({
-      blueprints: [{
-        title: '潮汐失语症',
-        premise: '每次退潮，全城都会忘记一个人。',
-        protagonist: { identity: '档案员', desire: '保存妹妹存在过的证据', obstacle: '记忆规则会反噬记录者' },
-        setting: '记忆随潮汐消退的海港城。',
-        stakes: '主角也会失去最重要的记忆。',
-        opening: '妹妹的户籍在主角眼前变成白纸。',
-        direction: '从私人拯救走向全城记忆权的争夺。',
-        tone: '潮湿、克制',
-        constraints: [],
-        longForm: {
-          engine: '每次潮汐都会抹除不同群体的记忆，而保存记忆会改变城市权力和人物关系。',
-          arcs: ['保存妹妹并发现规则', '争夺档案权并引发城市分裂', '决定谁有权定义共同记忆'],
-          openThreads: ['妹妹消失的原因', '旧档案馆的秘密', '主角被篡改的童年'],
-        },
-      }],
-    });
-
-    expect(proposals).toHaveLength(1);
-    expect(proposals[0].longForm.arcs).toHaveLength(3);
-  });
-
-  it('rejects generic filler that only labels three acts without concrete runway', () => {
-    const proposals = normalizeBlueprintProposals({
-      blueprints: [{
-        title: '升级之路', premise: '主角踏上冒险。',
-        protagonist: { identity: '冒险者', desire: '变强', obstacle: '敌人很多' },
-        setting: '幻想世界', stakes: '会失败', opening: '遇到第一个敌人', direction: '最终获胜', tone: '热血', constraints: [],
-        longForm: {
-          engine: '主角会不断遇到新的挑战并逐步升级',
-          arcs: ['初期冒险', '中期升级', '最终决战'],
-          openThreads: ['身世', '敌人', '伙伴'],
-        },
-      }],
-    });
-    expect(proposals).toEqual([]);
-  });
-
-  it('asks the model for novel-scale carrying capacity instead of a one-shot hook', () => {
+  it('organizes an existing outline without forcing new plot or expansion', () => {
     const prompt = buildBlueprintSystemPrompt();
-    expect(prompt).toContain('80–200 章');
-    expect(prompt).toContain('可再生的故事引擎');
-    expect(prompt).toContain('3–5 个卷级阶段');
-    expect(prompt).toContain('至少 3 条');
+    expect(prompt).toContain('主线就是全书的主体大纲');
+    expect(prompt).toContain('只返回 1 份');
+    expect(prompt).toContain('信息已经足够时允许保持简短');
+    expect(prompt).toContain('不强制新增贯穿目标');
+    expect(prompt).toContain('不规定扩写字数');
+    expect(prompt).toContain('不按卷逐段扩写');
+    expect(prompt).toContain('原有卷数与事件顺序');
+    expect(prompt).toContain('严格围绕作者');
+    expect(prompt).toContain('"mainlines"');
+    expect(prompt).not.toContain('longForm');
+    expect(prompt).not.toContain('80–200');
+    expect(prompt).not.toContain('20 万字');
   });
 
-  it('retries once when the first model response lacks novel-scale capacity', async () => {
-    const request = vi.mocked(requestCompletionWithUsage);
-    request.mockReset();
-    request
-      .mockResolvedValueOnce({ content: JSON.stringify({ blueprints: [{
-        title: '短梗', premise: '解决一件事。', protagonist: { identity: '路人', desire: '脱困', obstacle: '门锁了' },
-        setting: '密室', stakes: '迟到', opening: '门锁了', direction: '打开门', tone: '紧张', constraints: [],
-      }] }) })
-      .mockResolvedValueOnce({ content: JSON.stringify({
-        blueprints: [0, 1, 2].map((index) => ({ ...longBlueprint, title: `${longBlueprint.title}${index + 1}` })),
-      }) });
-
-    const proposals = await generateBlueprintProposals({ apiSettings, seed: '海港与失忆', maxTokens: 4000 });
-    expect(proposals).toHaveLength(3);
-    expect(request).toHaveBeenCalledTimes(2);
-    expect(request.mock.calls[1][0].messages.at(-1)?.content).toContain('未达到长篇承载标准');
+  it('passes the complete author input and preserves a single outline with paragraph breaks', async () => {
+    const seed = '背景:这是一个修仙世界，由数百个大大小小的宗门共同构成，世界灵气充足。故事是五位天之骄子为主要群像文。故事的反派为千年前被封印在魔渊之下的魔君仇千刃。故事分为三卷，第一卷写少年们的初识与相交。第二卷写魔渊裂隙被邪修打开，少年们通过一系列的事件逐渐揭开千年前的爱恨。第三卷写大决战的悲凉。\n规则:这是修仙的鼎盛时期，修仙等级为练气——筑基——金丹——元婴——化神——合体——渡劫——小乘——大乘';
+    const outline = '在宗门林立、灵气充足的修仙鼎盛时期，故事围绕五位天之骄子展开，他们在第一卷相识相交。\n\n第二卷中，邪修打开魔渊裂隙，少年们在一系列事件中逐渐揭开千年前的爱恨，以及被封印的魔君仇千刃的往事。第三卷走向与魔君的决战，以悲凉的基调呈现。';
+    request.mockResolvedValue({ content: JSON.stringify({ mainlines: [outline] }) });
+    const proposals = await generateBlueprintProposals({ apiSettings, seed, maxTokens: 4000 });
+    expect(proposals).toHaveLength(1);
+    expect(proposals[0].premise).toBe(outline);
+    expect(proposals[0].unparsed).toBeUndefined();
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls[0][0].messages).toContainEqual({ role: 'user', content: `作者的想法：${seed}` });
   });
 
-  it('continues with complete proposals when only the JSON closing delimiters were truncated', async () => {
-    const request = vi.mocked(requestCompletionWithUsage);
-    request.mockReset();
-    const content = JSON.stringify({ blueprints: [0, 1, 2].map((index) => ({ ...longBlueprint, title: `方案${index}` })) });
-    request.mockResolvedValueOnce({ content: content.slice(0, -2) });
-    const proposals = await generateBlueprintProposals({ apiSettings, seed: '海港与失忆', maxTokens: 4000 });
+  it('uses the selected model and its settings in one generation request', async () => {
+    request.mockResolvedValue({ content: JSON.stringify({ mainlines: ['寻找亲人', '追索亲人留下的线索', '完成与亲人的约定'] }) });
+    const proposals = await generate();
     expect(proposals).toHaveLength(3);
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls[0][0]).toMatchObject({ apiSettings: { model: 'selected-creation-model', temperature: 0.2, thinkingDisabled: false, streamingEnabled: false }, maxTokens: 4000 });
+    expect(request.mock.calls[0][0].responseFormat).toBeUndefined();
+  });
+
+  it('continues with fewer valid mainlines without asking the model to fill a quota', async () => {
+    request.mockResolvedValue({ content: '{"mainlines":["寻找亲人","找到回家的路"]}' });
+    expect(await generate()).toHaveLength(2);
     expect(request).toHaveBeenCalledTimes(1);
   });
 
-  it('keeps usable proposals so the author can continue when a supplemental repair fails', async () => {
-    const request = vi.mocked(requestCompletionWithUsage);
-    request.mockReset();
-    request.mockResolvedValueOnce({ content: JSON.stringify({ blueprints: [longBlueprint] }) })
-      .mockRejectedValueOnce(new Error('network unavailable'));
-    const proposals = await generateBlueprintProposals({ apiSettings, seed: '海港与失忆', maxTokens: 4000 });
-    expect(proposals).toHaveLength(1);
-    expect(proposals[0].title).toBe(longBlueprint.title);
+  it('keeps malformed JSON in three visible raw blocks without a repair request', async () => {
+    const content = '{"mainlines":["寻找亲人", "追寻踪迹", "未完成的第三条';
+    request.mockResolvedValue({ content });
+    const proposals = await generate();
+    expect(proposals).toHaveLength(3);
+    expect(proposals.every(item => item.unparsed)).toBe(true);
+    expect(proposals.map(item => item.premise).join('')).toBe(content);
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps all text when JSON is valid but its schema is unexpected', async () => {
+    const content = JSON.stringify({ ideas: ['寻找亲人', '寻回故乡', '解开旧案'] });
+    request.mockResolvedValue({ content });
+    const proposals = await generate();
+    expect(proposals.map(item => item.premise).join('')).toBe(content);
+    expect(proposals.every(item => item.unparsed)).toBe(true);
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not discard extra or invalid entries in a parsed response', async () => {
+    const content = JSON.stringify({ mainlines: ['第一条', null, '第三条', '第四条'] });
+    request.mockResolvedValue({ content });
+    expect((await generate()).map(item => item.premise).join('')).toBe(content);
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it('splits plain text at visible option headings', () => {
+    const text = '方案一：寻找亲人。\n方案二：追寻线索。\n方案三：履行约定。';
+    const blocks = splitRawMainlines(text);
+    expect(blocks).toHaveLength(3);
+    expect(blocks[1]).toContain('方案二');
+    expect(blocks[2]).toContain('方案三');
+    expect(blocks.join('')).toBe(text);
+  });
+
+  it('preserves unicode and the complete reply when boundaries cannot be recognized', () => {
+    const text = '寻找亲人🌊穿越海港🌙回到故乡';
+    const blocks = splitRawMainlines(text);
+    expect(blocks).toHaveLength(3);
+    expect(blocks.join('')).toBe(text);
+  });
+
+  it('keeps an introductory sentence with the first option rather than making it an option', () => {
+    const text = '三个方向如下：\n方案一：寻找亲人。\n方案二：追寻线索。\n方案三：履行约定。';
+    const blocks = splitRawMainlines(text);
+    expect(blocks).toHaveLength(3);
+    expect(blocks[0]).toContain('方案一');
+    expect(blocks[1]).toContain('方案二');
+    expect(blocks[2]).toContain('方案三');
+    expect(blocks.join('')).toBe(text);
+  });
+
+  it('reports an empty response instead of showing empty successful options', async () => {
+    request.mockResolvedValue({ content: '  ' });
+    await expect(generate()).rejects.toThrow('没有返回主线内容');
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps transport errors explicit', async () => {
+    request.mockRejectedValue(new Error('unauthorized'));
+    await expect(generate()).rejects.toThrow('unauthorized');
+    expect(request).toHaveBeenCalledTimes(1);
   });
 });

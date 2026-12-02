@@ -70,6 +70,11 @@ export async function writeSlotBook(db: SQLiteDatabase, novelId: string, worldId
   }
 }
 
+export async function insertMissingSlotBook(db: SQLiteDatabase, novelId: string, worldId: string, book: NovelSlotBook) {
+  const existing = await db.getFirstAsync<{ novelId: string }>('SELECT novel_id AS novelId FROM novel_slot_books WHERE novel_id = ? AND world_id = ?', novelId, worldId);
+  if (!existing) await writeSlotBook(db, novelId, worldId, book);
+}
+
 export async function readSlotBook(db: SQLiteDatabase, novelId: string, worldId: string): Promise<NovelSlotBook | null> {
   const row = await db.getFirstAsync<{ metadata: string }>(
     'SELECT metadata_json AS metadata FROM novel_slot_books WHERE novel_id = ? AND world_id = ?', novelId, worldId,

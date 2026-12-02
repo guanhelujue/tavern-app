@@ -1,7 +1,6 @@
-import { ENABLE_QUICK_TRAVEL } from '@/config/build-features';
 import { APP_UPDATE_REPOSITORY, APP_UPDATE_TIMEOUT_MS, type AppBuildVariant } from '@/config/app-update';
 
-export type AppReleaseAsset = { name: string; browserDownloadUrl: string; size?: number };
+export type AppReleaseAsset = { name: string; browserDownloadUrl: string; size?: number; sha256?: string };
 export type AppRelease = { tagName: string; name: string; body: string; publishedAt: string | null; htmlUrl: string; assets: AppReleaseAsset[] };
 export type AppUpdateCheckResult = { status: 'update-available' | 'up-to-date' | 'local-newer'; currentVersion: string; latest: AppRelease; matchingAsset?: AppReleaseAsset; variant: AppBuildVariant };
 
@@ -9,7 +8,7 @@ const GITHUB_API_URL = `https://api.github.com/repos/${APP_UPDATE_REPOSITORY}/re
 const VERSION_PATTERN = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 type ParsedVersion = { major: number; minor: number; patch: number; prerelease: string[] };
 
-export function getAppBuildVariant(): AppBuildVariant { return ENABLE_QUICK_TRAVEL ? 'full' : 'standard'; }
+export function getAppBuildVariant(): AppBuildVariant { return process.env.EXPO_PUBLIC_APK_VARIANT === 'standard' ? 'standard' : 'full'; }
 
 function parseVersion(value: string): ParsedVersion {
   const match = value.trim().match(VERSION_PATTERN);
@@ -60,7 +59,10 @@ function parseRelease(value: unknown): AppRelease {
   const assets = Array.isArray(item.assets) ? item.assets.flatMap((asset) => {
     if (!asset || typeof asset !== 'object') return [];
     const entry = asset as Record<string, unknown>;
-    return entry.state === 'uploaded' && typeof entry.name === 'string' && typeof entry.browser_download_url === 'string' && typeof entry.size === 'number' && entry.size > 0 && isAssetUrl(entry.browser_download_url, tag, entry.name) ? [{ name: entry.name, browserDownloadUrl: entry.browser_download_url, size: entry.size }] : [];
+    if (entry.state !== 'uploaded' || typeof entry.name !== 'string' || typeof entry.browser_download_url !== 'string'
+      || typeof entry.size !== 'number' || !Number.isSafeInteger(entry.size) || entry.size < 1 || !isAssetUrl(entry.browser_download_url, tag, entry.name)) return [];
+    const digest = typeof entry.digest === 'string' ? /^sha256:([0-9a-f]{64})$/i.exec(entry.digest)?.[1] : undefined;
+    return [{ name: entry.name, browserDownloadUrl: entry.browser_download_url, size: entry.size, sha256: digest?.toLowerCase() }];
   }) : [];
   return { tagName: tag, name: typeof item.name === 'string' && item.name.trim() ? item.name : tag, body: typeof item.body === 'string' ? item.body : '', publishedAt: typeof item.published_at === 'string' ? item.published_at : null, htmlUrl: item.html_url as string, assets };
 }

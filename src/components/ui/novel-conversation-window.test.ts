@@ -8,61 +8,33 @@ function read(relativePath: string) {
   return readFileSync(fileURLToPath(new URL(relativePath, import.meta.url)), 'utf8');
 }
 
-const novelScreenSource = read('../../app/novel/[novelId].tsx');
 const chapterWorkspaceSource = read('../desktop/DesktopChapterWorkspace.tsx');
-const storyMemorySource = read('../NovelStoryMemoryModal.tsx');
-const chatSettingsMenuSource = read('../ChatSettingsMenu.tsx');
-const actionMenuSource = read('../NovelActionMenuModal.tsx');
-const settingsSource = read('../../app/explore.tsx');
+const unsavedGuardSource = read('../../hooks/use-unsaved-changes-guard.ts');
+const settingsSource = read('../../features/settings/SettingsScreen.tsx');
 const storeSource = read('../../store/tavern-store.ts');
 const backdropSource = read('../ThemeBackdrop.tsx');
 
 describe('novel conversation rendering contract', () => {
-  it('routes legacy novel links into the unified chapter workspace', () => {
-    expect(novelScreenSource).toContain("return <Redirect href={novelId ? `/novel/workbench/${novelId}` : '/(tabs)/novels'} />");
-    expect(novelScreenSource).not.toContain('NovelPagedMarkdown');
-    expect(novelScreenSource).not.toContain('paginateNovelText');
+  it('keeps the unified chapter workspace as the only novel writing surface', () => {
     expect(chapterWorkspaceSource).toContain('DesktopChapterWorkspace');
     expect(chapterWorkspaceSource).toContain('NovelMobileChapterHome');
   });
 
   it('hydrates chapter bodies on selection and protects unsaved edits', () => {
     expect(chapterWorkspaceSource).toContain('hydrateChapter(selectedId)');
-    expect(chapterWorkspaceSource).toContain('usePreventRemove(dirty');
-    expect(chapterWorkspaceSource).toContain('beforeunload');
+    expect(chapterWorkspaceSource).toContain('useUnsavedChangesGuard(dirty || isSaving');
+    expect(chapterWorkspaceSource).toContain('blockedRef: savingRef');
+    expect(unsavedGuardSource).toContain('usePreventRemove(when && focused');
+    expect(unsavedGuardSource).toContain('beforeunload');
   });
 
-  it('does not replay the memory modal entrance when an injection switch changes', () => {
-    const entranceEffect = storyMemorySource.match(
-      /useEffect\(\(\) => \{[\s\S]*?Animated\.spring\(reveal,[\s\S]*?\}, \[([^\]]+)\]\);/,
-    );
-    expect(entranceEffect?.[1]).toBeDefined();
-    expect(entranceEffect?.[1]).not.toContain('injectionToggles');
-    expect(entranceEffect?.[1]).not.toContain('longTermMemory');
-    expect(entranceEffect?.[1]).not.toContain('midTermMemories');
-    expect(entranceEffect?.[1]).not.toContain('shortTermMemories');
+  it('keeps a dirty new chapter mounted until its first round is submitted', () => {
+    expect(chapterWorkspaceSource).toContain('async function save(draft: Draft, navigate = true)');
+    expect(chapterWorkspaceSource).toContain('save(draft, false)');
+    expect(chapterWorkspaceSource).toContain('targetWords: roundTargetWords');
   });
 
-  it('uses a full-width compact header and a bounded scrolling body on phones', () => {
-    expect(storyMemorySource).toContain('styles.headerCopyCompact');
-    expect(storyMemorySource).toContain('styles.titleCompact');
-    expect(storyMemorySource).toContain('styles.headerTelemetryCompact');
-    expect(storyMemorySource).toContain('styles.scrollCompact');
-    expect(storyMemorySource).toContain('styles.secondaryButtonCompact');
-  });
 
-  it('does not use the novel cover as an implicit conversation background', () => {
-    expect(novelScreenSource).toContain('Redirect');
-    expect(novelScreenSource).not.toContain('novel?.chatBackgroundUri || novel?.coverImageUri');
-  });
-
-  it('groups secondary composer and archive actions behind compact entries', () => {
-    expect(chatSettingsMenuSource).toContain("key: 'archiveActions'");
-    expect(chatSettingsMenuSource).toContain("key: 'editNovel'");
-    expect(chatSettingsMenuSource).not.toContain("key: 'exportNovel'");
-    expect(chatSettingsMenuSource).not.toContain("key: 'deleteNovel'");
-    expect(actionMenuSource).toContain('items.map((item, index)');
-  });
 });
 
 describe('observatory backdrop contract', () => {

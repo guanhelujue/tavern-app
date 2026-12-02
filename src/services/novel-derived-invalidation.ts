@@ -1,15 +1,21 @@
+import { runDatabaseWrite } from '@/db/transaction';
 import { getAppDatabase } from '@/db/database';
 import { Platform } from 'react-native';
 import { markMemoriesStaleByChapter } from '@/db/repositories/memories';
 import { markStoryFactsStaleByChapter } from '@/db/repositories/story-facts';
 import { invalidateStoryAnalysis } from '@/services/novel-story-state';
 import type { Novel, NovelStoryAnalysis } from '@/types/tavern';
+import { getStoryLoreSource } from '@/utils/novel-lore';
 
 function markCollectionStale<T extends { stale?: boolean; stateVersion?: number }>(
   items: T[] | undefined,
   stateVersion: number,
 ) {
   return (items ?? []).map((item) => ({ ...item, stale: true, stateVersion }));
+}
+
+function invalidateFromChapter<T extends { locked?: boolean }>(item: T, chapter: number | undefined, fromChapter: number, stateVersion: number): T {
+  return !item.locked && chapter !== undefined && chapter > 0 && chapter >= fromChapter ? { ...item, stale: true, stateVersion } : item;
 }
 
 /** Pure invalidation for the in-memory compatibility projection. */
@@ -22,7 +28,7 @@ export function invalidateNovelDerivedState(
   const nextNovel: Novel = {
     ...novel,
     characterDossiers: markCollectionStale(novel.characterDossiers, stateVersion),
-    loreEntries: markCollectionStale(novel.loreEntries, stateVersion),
+    loreEntries: (novel.loreEntries ?? []).map(entry => invalidateFromChapter(entry, getStoryLoreSource(entry)?.chapter, fromChapterIndex, stateVersion)),
     relationGraphs: (novel.relationGraphs ?? []).map((graph) => ({
       ...graph,
       stale: true,
@@ -38,7 +44,7 @@ export function invalidateNovelDerivedState(
   const nextAnalysis = invalidateStoryAnalysis(analysis, fromChapterIndex);
   if (nextAnalysis) {
     nextAnalysis.stateVersion = stateVersion;
-    nextAnalysis.worldFacts = markCollectionStale(nextAnalysis.worldFacts, stateVersion);
+    nextAnalysis.worldFacts = nextAnalysis.worldFacts.map(fact => invalidateFromChapter(fact, fact.sourceChapter, fromChapterIndex, stateVersion));
     nextAnalysis.characters = markCollectionStale(nextAnalysis.characters, stateVersion);
     nextAnalysis.characterStates = markCollectionStale(nextAnalysis.characterStates, stateVersion);
     nextAnalysis.relationships = markCollectionStale(nextAnalysis.relationships, stateVersion);
@@ -58,10 +64,13 @@ export function invalidateNovelDerivedState(
 export async function invalidateNovelDerivedStateInDatabase(
   novelId: string,
   chapterId: string,
+  chapterIndex: number,
 ) {
   if (Platform.OS === 'web') return;
   const db = await getAppDatabase();
   const now = new Date().toISOString();
-  await markMemoriesStaleByChapter(db, novelId, chapterId, now);
-  await markStoryFactsStaleByChapter(db, novelId, chapterId, now);
+  await runDatabaseWrite(db, async (tx) => {
+    await markMemoriesStaleByChapter(tx, novelId, chapterId, now);
+    await markStoryFactsStaleByChapter(tx, novelId, chapterId, chapterIndex, now);
+  });
 }

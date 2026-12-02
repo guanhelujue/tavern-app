@@ -1,4 +1,6 @@
 import { buildModelsEndpoint, filterTextModels } from '../utils/models';
+import type { LlmProvider } from '../types/tavern';
+import { isGeminiGenerativeLanguageBaseUrl, resolveGeminiNativeRoot } from './gemini-native';
 
 const MODEL_CACHE_TTL_MS = 10 * 60_000;
 const MODEL_REQUEST_TIMEOUT_MS = 15_000;
@@ -14,18 +16,15 @@ type CacheEntry = {
   source: 'remote';
   cachedAt: number;
   apiKey: string;
-  auth?: 'bearer' | 'x-api-key' | 'x-goog-api-key';
+  auth?: LlmProvider['auth'];
 };
 const cache = new Map<string, CacheEntry>();
 
-function isGeminiBaseUrl(baseUrl: string) {
-  return /generativelanguage\.googleapis\.com/i.test(baseUrl);
-}
-
-function providerModelsEndpoint(providerId: string | undefined, baseUrl: string) {
+function providerModelsEndpoint(providerId: string | undefined, baseUrl: string, protocol?: LlmProvider['protocol']) {
   const root = baseUrl.trim().replace(/\/+$/, '');
-  if (providerId === 'gemini' || isGeminiBaseUrl(root)) {
-    return `${root}/v1beta/models`;
+  if (!root) return '';
+  if (protocol === 'google-generate-content' || (!protocol && (providerId === 'gemini' || isGeminiGenerativeLanguageBaseUrl(root)))) {
+    return `${resolveGeminiNativeRoot(root)}/models`;
   }
   return buildModelsEndpoint(root);
 }
@@ -33,13 +32,14 @@ function providerModelsEndpoint(providerId: string | undefined, baseUrl: string)
 function authHeaders(
   providerId: string | undefined,
   apiKey: string,
-  auth?: 'bearer' | 'x-api-key' | 'x-goog-api-key',
+  auth?: LlmProvider['auth'],
 ): Record<string, string> {
   const headers: Record<string, string> = { Accept: 'application/json' };
   const key = apiKey.trim();
   if (!key) return headers;
-  if (auth === 'x-goog-api-key' || providerId === 'gemini') headers['x-goog-api-key'] = key;
-  else if (auth === 'x-api-key' || providerId === 'anthropic') {
+  if (auth === 'none') return headers;
+  if (auth === 'x-goog-api-key' || (!auth && providerId === 'gemini')) headers['x-goog-api-key'] = key;
+  else if (auth === 'x-api-key' || (!auth && providerId === 'anthropic')) {
     headers['x-api-key'] = key;
     headers['anthropic-version'] = '2023-06-01';
   } else headers.Authorization = `Bearer ${key}`;
@@ -65,47 +65,47 @@ export async function discoverProviderModels(input: {
   providerId?: string;
   baseUrl: string;
   apiKey?: string;
-  auth?: 'bearer' | 'x-api-key' | 'x-goog-api-key';
+  auth?: LlmProvider['auth'];
+  protocol?: LlmProvider['protocol'];
   refresh?: boolean;
   fetchImpl?: typeof fetch;
 }): Promise<DiscoveredModels> {
   const fetchImpl = input.fetchImpl ?? globalThis.fetch;
-  const cacheKey = `${input.providerId ?? ''}\u0000${input.baseUrl}`;
-  const apiKey = input.apiKey?.trim() ?? '';
+  const cacheKey = [input.providerId ?? '', input.baseUrl.trim().replace(/\/+$/, ''), input.protocol ?? ''].join('\u0000');
+  const apiKey = input.auth === 'none' ? '' : input.apiKey?.trim() ?? '';
   const entry = cache.get(cacheKey);
   const cached = entry?.apiKey === apiKey && entry.auth === input.auth ? entry : undefined;
-  if (!apiKey) {
-    return { models: [], source: 'remote', cached: false };
+  if (!apiKey && input.auth !== 'none') {
+    throw new Error('请先填写 API Key；免鉴权服务请将鉴权方式设为“无需鉴权”。');
   }
   if (!input.refresh && cached && Date.now() - cached.cachedAt < MODEL_CACHE_TTL_MS) {
     return { models: cached.models, source: cached.source, cached: true };
   }
-  const failedRemoteResult = (): DiscoveredModels => cached?.source === 'remote'
-    ? { models: cached.models, source: 'remote', cached: true }
-    : { models: [], source: 'remote', cached: false };
-  const endpoint = providerModelsEndpoint(input.providerId, input.baseUrl);
+  const endpoint = providerModelsEndpoint(input.providerId, input.baseUrl, input.protocol);
   if (!endpoint) {
-    return failedRemoteResult();
+    throw new Error('请先填写模型服务的 Base URL。');
   }
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), MODEL_REQUEST_TIMEOUT_MS);
   try {
     const response = await fetchImpl(endpoint, {
-      headers: authHeaders(input.providerId, input.apiKey ?? '', input.auth),
+      headers: authHeaders(input.providerId, apiKey, input.auth),
       signal: controller.signal,
     });
-    const text = await response.text();
     if (!response.ok) {
-      return failedRemoteResult();
+      throw new Error(`获取模型列表失败（HTTP ${response.status}）。`);
     }
+    const text = await response.text();
     const models = filterTextModels(parseModelIds(JSON.parse(text)));
-    if (models.length === 0) return failedRemoteResult();
+    if (models.length === 0) throw new Error('服务未返回可用的文本模型。');
     const result = { models, source: 'remote' as const };
     cache.set(cacheKey, { ...result, cachedAt: Date.now(), apiKey, auth: input.auth });
     return { ...result, cached: false };
-  } catch {
-    return failedRemoteResult();
+  } catch (error) {
+    if (cached) return { models: cached.models, source: 'remote', cached: true };
+    if (controller.signal.aborted) throw new Error('获取模型列表超时。');
+    throw error;
   } finally {
     clearTimeout(timeout);
   }

@@ -16,9 +16,6 @@ export function hasChapterPlanning(value?: NovelChapterPlanning): boolean {
   return Boolean(value && CHAPTER_PLANNING_FIELDS.some(({ key }) => value[key].trim()));
 }
 
-export function buildChapterInstruction(prompt: string, planning?: NovelChapterPlanning): string {
-  const details = planning ? CHAPTER_PLANNING_FIELDS
-    .filter(({ key }) => planning[key].trim())
-    .map(({ key, label }) => `${label}：${planning[key].trim()}`) : [];
-  return [prompt.trim(), details.length ? `【本章规划】\n${details.join('\n')}` : ''].filter(Boolean).join('\n\n');
+export function buildChapterInstruction(prompt: string, _legacyPlanning?: NovelChapterPlanning): string {
+  return prompt.trim();
 }

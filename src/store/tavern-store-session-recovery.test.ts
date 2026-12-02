@@ -1,3 +1,6 @@
+import 'fake-indexeddb/auto';
+import { waitForNovelCommands } from '@/application/novel-command';
+import { waitForDatabaseWrites } from '@/db/transaction';
 import { describe, expect, it, vi } from 'vitest';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { migrateDatabase } from '@/db/migrations';
@@ -5,6 +8,7 @@ import { getNovelAuditSourceFingerprint } from '@/services/novel-audit-freshness
 
 (globalThis as typeof globalThis & { __DEV__?: boolean }).__DEV__ = false;
 const dbRef = vi.hoisted(() => ({ current: null as any }));
+const memoryMerge = vi.hoisted(() => ({ resolve: null as ((value: any) => void) | null }));
 
 // Keep this integration seam real: only the persistence boundary is replaced so the
 // store actions and their DB/session repositories execute normally.
@@ -49,8 +53,72 @@ vi.mock('@/services/novel-rewrite-pipeline', async (importOriginal) => ({
   auditRewriteChapter: vi.fn(),
   reviseRewriteChapter: vi.fn(),
 }));
+vi.mock('@/services/novel-memory', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/services/novel-memory')>(),
+  mergeShortTermIntoLongTermMemory: vi.fn(() => new Promise((resolve) => { memoryMerge.resolve = resolve; })),
+}));
 
 describe('tavern store session recovery integration', () => {
+  it('does not overwrite a short-term memory appended while compression is waiting', async () => {
+    const { useTavernStore } = await import('./tavern-store');
+    const { Platform } = await import('react-native');
+    const originalPlatform = Platform.OS;
+    const originalState = useTavernStore.getState();
+    const restore = {
+      databaseMode: originalState.databaseMode,
+      novels: originalState.novels,
+      novelConversationMeta: originalState.novelConversationMeta,
+    };
+    (Platform as any).OS = 'web';
+    try {
+      const id = 'memory-race';
+      useTavernStore.setState({
+        databaseMode: 'web-fallback',
+        novels: [{ id, name: '记忆竞态', chapters: [], cast: [] } as any],
+        novelConversationMeta: { [id]: { id: `${id}-meta`, novelId: id, title: '记忆竞态', longTermMemory: '', midTermMemories: ['中期'], shortTermMemories: ['旧记忆'] } as any },
+      } as any);
+      const merging = useTavernStore.getState().mergeNovelShortTermMemories(id);
+      await vi.waitFor(() => expect(memoryMerge.resolve).not.toBeNull());
+      useTavernStore.setState((state) => ({
+        novelConversationMeta: { ...state.novelConversationMeta, [id]: { ...state.novelConversationMeta[id], shortTermMemories: ['旧记忆', '并发新增'] } },
+      }) as any);
+      memoryMerge.resolve?.({ longTermMemory: '压缩结果', midTermMemories: [], shortTermMemories: [] });
+      await expect(merging).rejects.toThrow('记忆在合并期间发生了变化');
+      expect(useTavernStore.getState().novelConversationMeta[id].shortTermMemories).toEqual(['旧记忆', '并发新增']);
+    } finally {
+      memoryMerge.resolve = null;
+      useTavernStore.setState(restore as any);
+      (Platform as any).OS = originalPlatform;
+    }
+  });
+
+  it('migrates the parked web legacy session once and keeps the live world scoped', async () => {
+    const { useTavernStore } = await import('./tavern-store');
+    const { Platform } = await import('react-native');
+    const originalPlatform = Platform.OS;
+    (Platform as any).OS = 'web';
+    try {
+      const { merge, partialize } = (await import('./tavern-store')).legacyWorkspaceFormat;
+      const state = useTavernStore.getState();
+      const id = 'novel-1';
+      const novel = { id, name: 'Imported', playerName: '', quickTravel: { activeWorldId: 'world-a' } };
+      const message = (content: string) => ({ id: content, role: 'assistant', content });
+      const meta = { id: 'meta', novelId: id, title: novel.name };
+      const upgraded = merge!({
+        novels: [novel],
+        novelConversations: { [id]: [message('active world')] },
+        novelConversationMeta: { [id]: meta },
+        novelWorldSessions: { [id]: { messages: [message('root')], meta } },
+      }, state);
+      expect(upgraded.novelConversations[id][0].content).toBe('root');
+      expect(upgraded.novelWorldSessions[id + '::world-a'].messages[0].content).toBe('active world');
+      expect(upgraded.novelWorldSessions[id]).toBeUndefined();
+      const reopened = merge!(partialize!(upgraded), state);
+      expect(reopened.novelConversations[id]).toEqual(upgraded.novelConversations[id]);
+      expect(reopened.novelWorldSessions).toEqual(upgraded.novelWorldSessions);
+    } finally { (Platform as any).OS = originalPlatform; }
+  });
+
   it('persists a created novel through the real action and database boundary', async () => {
     const raw = new DatabaseSync(':memory:');
     dbRef.current = {
@@ -72,6 +140,7 @@ describe('tavern store session recovery integration', () => {
     };
     await migrateDatabase(dbRef.current);
     const module = await import('./tavern-store');
+    await vi.waitFor(() => expect(['pending', 'migrating']).not.toContain(module.useTavernStore.getState().databaseMode));
     module.useTavernStore.setState({ databaseMode: 'sqlite' } as any);
     const id = module.useTavernStore.getState().createNovel({
       name: '集成测试', shortIntro: '', detailedIntro: '', systemPrompt: '', writingStyle: '',
@@ -81,8 +150,7 @@ describe('tavern store session recovery integration', () => {
       chapters: [], foreshadowings: [], audits: [], outlineVersions: [], outlineProposals: [],
       dialogueSamples: [], styleFeatures: [], chapterBackups: [], defaultModelId: '', autoSuggestRoutes: false,
     } as any);
-    const { enqueueNovelWrite } = await import('@/db/novel-write-repository');
-    await enqueueNovelWrite(id, async () => undefined);
+    await waitForNovelCommands(id); await waitForDatabaseWrites();
     expect(raw.prepare('SELECT name FROM novels WHERE id = ?').get(id)?.name).toBe('集成测试');
     raw.close();
   });
@@ -112,13 +180,13 @@ describe('tavern store session recovery integration', () => {
     const id = module.useTavernStore.getState().createNovel({
       name: '备份测试', shortIntro: '', detailedIntro: '', systemPrompt: '', writingStyle: '', shortTermMemoryPrompt: '', midTermMemoryPrompt: '', longTermMemoryPrompt: '', playerName: '', playerPersona: '', playerMotive: '', worldName: '', worldEra: '', worldConflict: '', worldTone: '', mainPlot: '', initialStoryState: '', gameRules: '', cast: [], characterDossiers: [], loreEntries: [], chapters: [], foreshadowings: [], audits: [], outlineVersions: [], outlineProposals: [], dialogueSamples: [], styleFeatures: [], chapterBackups: [], defaultModelId: '', autoSuggestRoutes: false,
     } as any);
-    const { enqueueNovelWrite } = await import('@/db/novel-write-repository');
-    await enqueueNovelWrite(id, async () => undefined);
+    await waitForNovelCommands(id); await waitForDatabaseWrites();
     const messages = Array.from({ length: 125 }, (_, index) => ({ id: `native-${index}`, characterId: id, worldId: 'legacy', role: index % 2 ? 'assistant' : 'user', content: `message-${index}`, status: 'complete', createdAt: new Date(2026, 0, 1, 0, 0, index).toISOString(), updatedAt: new Date(2026, 0, 1, 0, 0, index).toISOString() }));
     const { replaceSessionMessages } = await import('@/db/novel-session-repository');
     await replaceSessionMessages(dbRef.current, id, 'legacy', messages as any);
     await dbRef.current.runAsync("INSERT INTO chapters (id, novel_id, chapter_index, title, content, status, created_at, updated_at, json_extra) VALUES (?, ?, 1, '一', '全文章节', 'final', 'now', 'now', '{}')", 'chapter-native', id);
     module.useTavernStore.setState({ novelConversations: { ...module.useTavernStore.getState().novelConversations, [id]: messages.slice(-20) }, novelConversationMeta: { ...module.useTavernStore.getState().novelConversationMeta, [id]: { ...module.useTavernStore.getState().novelConversationMeta[id], shortTermMemories: ['memory'] } } } as any);
+    await module.useTavernStore.getState().updateNovelStoryMemories(id, { longTermMemory: '', midTermMemories: [], shortTermMemories: ['memory'] });
     const backup = await module.useTavernStore.getState().buildNovelBackup(id);
     expect(backup.messages).toHaveLength(125);
     expect(backup.novel?.chapters?.[0]?.content).toBe('全文章节');
@@ -151,112 +219,46 @@ describe('tavern store session recovery integration', () => {
     expect(module.useTavernStore.getState().novelConversationMeta[id]?.shortTermMemories).toEqual([]);
     await module.useTavernStore.getState().deleteNovelMessage(id, 'native-124');
     expect((await dbRef.current.getFirstAsync('SELECT COUNT(*) AS count FROM messages WHERE id = ?', 'native-124') as { count: number } | null)?.count).toBe(0);
-    await module.useTavernStore.getState().importSessionBundle(backup);
+    const childHistory = {
+      id: 'child-history', characterId: id, worldId: 'world-child', role: 'assistant',
+      content: '旧子世界正文', status: 'complete', createdAt: 'now', updatedAt: 'now',
+    } as any;
+    const bundleWithChildHistory = {
+      ...backup,
+      novel: { ...backup.novel!, quickTravel: { activeWorldId: 'world-child', worlds: [{ id: 'world-child', mission: '旧任务' }] } },
+      messages: [childHistory],
+      worldSessions: {
+        ...backup.worldSessions,
+        'world-child': {
+          messages: [childHistory],
+          meta: { ...backup.config, id: `${backup.sessionId}-child-conversation`, novelId: backup.sessionId },
+        },
+      },
+    };
+    await module.useTavernStore.getState().importSessionBundle(bundleWithChildHistory as any);
     const ids = (await dbRef.current.getAllAsync('SELECT id FROM novels') as { id: string }[]).map((row) => row.id);
     expect(ids).toContain(id);
     expect(ids.length).toBeGreaterThan(1);
     const importedId = ids.find((item) => item !== id)!;
     const { readAllSessionMessages, readConversationState, readSlotBook } = await import('@/db/novel-session-repository');
     expect(await readAllSessionMessages(dbRef.current, importedId, 'legacy')).toHaveLength(125);
+    expect(await readAllSessionMessages(dbRef.current, importedId, 'world-child')).toHaveLength(1);
+    expect((await readAllSessionMessages(dbRef.current, importedId, 'world-child'))[0].content).toBe('旧子世界正文');
     expect((await readConversationState(dbRef.current, importedId, 'legacy'))?.shortTermMemories).toEqual(['memory']);
     expect((await readSlotBook(dbRef.current, importedId, 'legacy'))?.slots[0].messages).toHaveLength(125);
+    const exportedCopy = await module.useTavernStore.getState().buildNovelBackup(importedId);
+    expect(exportedCopy.novel?.quickTravel).toEqual(bundleWithChildHistory.novel.quickTravel);
+    expect(exportedCopy.messages).toHaveLength(125);
+    expect(exportedCopy.worldSessions?.['world-child'].messages[0].content).toBe('旧子世界正文');
     expect((await dbRef.current.getFirstAsync('SELECT content FROM chapters WHERE novel_id = ?', importedId)).content).toBe('全文章节');
     expect(await readAllSessionMessages(dbRef.current, id, 'legacy')).toHaveLength(124);
-    await enqueueNovelWrite(importedId, async () => undefined);
+    await waitForNovelCommands(importedId); await waitForDatabaseWrites();
     module.useTavernStore.setState({ databaseMode: 'pending' });
     raw.close();
   });
 
-  it('keeps quick-travel world sessions isolated and rejects a failed switch without publishing state', async () => {
-    const raw = new DatabaseSync(':memory:');
-    dbRef.current = {
-      execAsync: async (sql: string) => raw.exec(sql),
-      getFirstAsync: async <T>(sql: string, ...params: SQLInputValue[]) => raw.prepare(sql).get(...params) as T | null,
-      getAllAsync: async <T>(sql: string, ...params: SQLInputValue[]) => raw.prepare(sql).all(...params) as T[],
-      runAsync: async (sql: string, ...params: SQLInputValue[]) => raw.prepare(sql).run(...params),
-      withTransactionAsync: async (task: () => Promise<void>) => {
-        raw.exec('BEGIN');
-        try { await task(); raw.exec('COMMIT'); } catch (error) { raw.exec('ROLLBACK'); throw error; }
-      },
-    };
-    let transactionQueue: Promise<void> = Promise.resolve();
-    dbRef.current.withExclusiveTransactionAsync = (task: (db: typeof dbRef.current) => Promise<void>) => {
-      const transactionDb = dbRef.current;
-      const operation = transactionQueue.catch(() => undefined).then(() => transactionDb.withTransactionAsync(() => task(transactionDb)));
-      transactionQueue = operation;
-      return operation;
-    };
-    await migrateDatabase(dbRef.current);
-    const module = await import('./tavern-store');
-    module.useTavernStore.setState({ databaseMode: 'sqlite' } as any);
-    const id = module.useTavernStore.getState().createNovel({
-      name: '世界切换', shortIntro: '', detailedIntro: '', systemPrompt: '', writingStyle: '', shortTermMemoryPrompt: '', midTermMemoryPrompt: '', longTermMemoryPrompt: '', playerName: '', playerPersona: '', playerMotive: '', worldName: '', worldEra: '', worldConflict: '', worldTone: '', mainPlot: '', initialStoryState: '', gameRules: '', cast: [], characterDossiers: [], loreEntries: [], chapters: [], foreshadowings: [], audits: [], outlineVersions: [], outlineProposals: [], dialogueSamples: [], styleFeatures: [], chapterBackups: [], defaultModelId: '', autoSuggestRoutes: false,
-    } as any);
-    const { enqueueNovelWrite } = await import('@/db/novel-write-repository');
-    await enqueueNovelWrite(id, async () => undefined);
-    const a = await module.useTavernStore.getState().addQuickTravelWorld(id, { name: 'A' } as any);
-    const b = await module.useTavernStore.getState().addQuickTravelWorld(id, { name: 'B' } as any);
-    expect(a).toBeTruthy();
-    expect(b).toBeTruthy();
-    const { replaceSessionMessages } = await import('@/db/novel-session-repository');
-    for (const [worldId, content] of [[a!, 'A-memory'], [b!, 'B-memory']] as const) {
-      await replaceSessionMessages(dbRef.current, id, worldId, [{ id: `${worldId}-message`, characterId: id, worldId, role: 'user', content, status: 'complete', createdAt: 'now', updatedAt: 'now' }] as any);
-    }
-    expect(await module.useTavernStore.getState().switchQuickTravelWorld(id, a!)).toBe(true);
-    expect(module.useTavernStore.getState().novelConversations[id]?.[0]?.content).toBe('A-memory');
-    expect(await module.useTavernStore.getState().switchQuickTravelWorld(id, b!)).toBe(true);
-    expect(module.useTavernStore.getState().novelConversations[id]?.[0]?.content).toBe('B-memory');
-    const before = module.useTavernStore.getState().novelConversations[id];
-    expect(await module.useTavernStore.getState().switchQuickTravelWorld(id, 'missing-world')).toBe(false);
-    expect(module.useTavernStore.getState().novelConversations[id]).toBe(before);
-
-    const { beginNovelRequest } = await import('@/services/novel-request-lifecycle');
-    const realRead = dbRef.current.getAllAsync;
-    let releaseRead!: () => void;
-    let readStarted!: () => void;
-    const delayed = new Promise<void>((resolve) => { releaseRead = resolve; });
-    const started = new Promise<void>((resolve) => { readStarted = resolve; });
-    dbRef.current.getAllAsync = async (sql: string, ...params: SQLInputValue[]) => {
-      if (sql.includes('FROM messages') && params.includes(a!)) { readStarted(); await delayed; }
-      return realRead(sql, ...params);
-    };
-    const switching = module.useTavernStore.getState().switchQuickTravelWorld(id, a!);
-    await started;
-    expect(beginNovelRequest(id)).toBeNull();
-    expect(module.useTavernStore.getState().novelConversations[id]).toBe(before);
-    releaseRead();
-    await switching;
-    dbRef.current.getAllAsync = async (sql: string, ...params: SQLInputValue[]) => {
-      if (sql.includes('FROM messages')) throw new Error('read failed');
-      return realRead(sql, ...params);
-    };
-    const currentA = module.useTavernStore.getState().novelConversations[id];
-    await expect(module.useTavernStore.getState().switchQuickTravelWorld(id, b!)).rejects.toThrow('read failed');
-    expect(module.useTavernStore.getState().novelConversations[id]).toBe(currentA);
-    dbRef.current.getAllAsync = realRead;
-    const setChapter = (chapter: number) => {
-      const novel = module.useTavernStore.getState().novels.find((item) => item.id === id)!;
-      module.useTavernStore.getState().updateNovel(id, { quickTravel: { ...novel.quickTravel!, worlds: novel.quickTravel!.worlds.map((world) => world.id === a ? { ...world, runtime: { ...world.runtime, currentChapter: chapter } } : world) } });
-    };
-    setChapter(2);
-    const checkpoint = await module.useTavernStore.getState().createNovelSaveSlot(id, 'chapter-two');
-    if (!checkpoint.ok) throw new Error('save failed');
-    setChapter(5);
-    await module.useTavernStore.getState().switchNovelSaveSlot(id, checkpoint.slotId!);
-    expect(module.useTavernStore.getState().novels.find((item) => item.id === id)?.quickTravel?.worlds.find((world) => world.id === a)?.runtime.currentChapter).toBe(2);
-    const storedNovel = JSON.parse((await dbRef.current.getFirstAsync('SELECT json_extra AS json FROM novels WHERE id = ?', id)).json);
-    expect(storedNovel.quickTravel.worlds.find((world: any) => world.id === a).runtime.currentChapter).toBe(2);
-    module.useTavernStore.setState((state) => ({ novels: state.novels.map((novel) => novel.id === id ? { ...novel, novelContinuationPlans: [{ planId: 'shared-plan', sourceChapterId: '', createdAt: 'now', updatedAt: 'now' }] as any } : novel) }));
-    const backup = await module.useTavernStore.getState().buildNovelBackup(id);
-    await module.useTavernStore.getState().importSessionBundle(backup);
-    expect(await dbRef.current.getAllAsync('SELECT id FROM novel_continuation_plans')).toHaveLength(2);
-    for (const novel of module.useTavernStore.getState().novels) await enqueueNovelWrite(novel.id, async () => undefined);
-    module.useTavernStore.setState({ databaseMode: 'pending' });
-    raw.close();
-  });
   it('keeps Web memories and snapshots without SQLite and retries a failed explicit save', async () => {
     const { Platform } = await import('react-native');
-    const storage = (await import('@react-native-async-storage/async-storage')).default;
     const { getAppDatabase } = await import('@/db/database');
     const { waitForNovelPersistence } = await import('@/services/novel-persistence-gate');
     const { useTavernStore } = await import('./tavern-store');
@@ -268,19 +270,28 @@ describe('tavern store session recovery integration', () => {
       const id = useTavernStore.getState().createNovel({ ...template, quickTravel: undefined, chapters: [], name: 'Web test' } as any);
       useTavernStore.setState((state) => ({ novelConversations: { ...state.novelConversations, [id]: [
         { id: 'web-message', characterId: id, role: 'assistant', content: 'original', status: 'complete', createdAt: 'now', updatedAt: 'now' },
-      ] } }));
+      ] }, novelWorldSessions: {
+        ...state.novelWorldSessions,
+        [id]: {
+          messages: [{ id: 'stale-world-message', characterId: id, role: 'assistant', content: 'stale world cache', status: 'complete', createdAt: 'now', updatedAt: 'now' } as any],
+          meta: state.novelConversationMeta[id],
+        },
+      } }));
+      const liveBackup = await useTavernStore.getState().buildNovelBackup(id);
+      expect(liveBackup.messages[0].content).toBe('original');
+      expect(liveBackup.worldSessions?.legacy?.messages[0].content).toBe('original');
       const databaseCalls = vi.mocked(getAppDatabase).mock.calls.length;
       await useTavernStore.getState().updateNovelStoryMemories(id, { longTermMemory: 'long', midTermMemories: ['mid'], shortTermMemories: ['short'] });
       const checkpoint = await useTavernStore.getState().createNovelSaveSlot(id, 'web-checkpoint');
       if (!checkpoint.ok) throw new Error('checkpoint failed');
       await waitForNovelPersistence();
       const before = useTavernStore.getState().novelConversations[id];
-      vi.mocked(storage.setItem).mockRejectedValueOnce(new Error('quota'));
+      vi.spyOn(await import('@/services/web-novel-repository'), 'commitWorkspacePatch').mockRejectedValueOnce(new Error('quota'));
       await expect(useTavernStore.getState().editNovelMessage(id, 'web-message', 'changed')).rejects.toThrow('quota');
       expect(useTavernStore.getState().novelConversations[id]).toBe(before);
       await useTavernStore.getState().editNovelMessage(id, 'web-message', 'changed');
       await useTavernStore.getState().switchNovelSaveSlot(id, checkpoint.slotId!);
-      const persisted = useTavernStore.persist.getOptions().partialize!(useTavernStore.getState()) as Pick<ReturnType<typeof useTavernStore.getState>, 'novelConversations' | 'novelConversationMeta' | 'novelSlotBooks'>;
+      const persisted = (await import('./tavern-store')).legacyWorkspaceFormat.partialize!(useTavernStore.getState()) as Pick<ReturnType<typeof useTavernStore.getState>, 'novelConversations' | 'novelConversationMeta' | 'novelSlotBooks'>;
       expect(persisted.novelConversations?.[id][0].content).toBe('original');
       expect(persisted.novelConversationMeta[id].longTermMemory).toBe('long');
       expect(persisted.novelSlotBooks[id].slots.find((slot) => slot.id === checkpoint.slotId)?.messages).toHaveLength(1);
@@ -310,7 +321,6 @@ describe('tavern store session recovery integration', () => {
     };
     await migrateDatabase(dbRef.current);
     const { useTavernStore } = await import('./tavern-store');
-    const { enqueueNovelWrite } = await import('@/db/novel-write-repository');
     const pipeline = await import('@/services/novel-rewrite-pipeline');
     const template = useTavernStore.getState().novels[0];
     useTavernStore.setState({ databaseMode: 'sqlite' });
@@ -319,7 +329,7 @@ describe('tavern store session recovery integration', () => {
       summary: '摘要', goal: '目标', status: 'draft' as const, createdAt: 'now', updatedAt: 'now',
     };
     const id = useTavernStore.getState().createNovel({
-      ...template, name: 'AI 修订测试', chapters: [chapter], chapterBackups: [], quickTravel: undefined,
+      ...template, name: 'AI 修订测试', chapters: [chapter], chapterBackups: [],
     });
     useTavernStore.setState((state) => ({
       novels: state.novels.map((novel) => novel.id === id ? {
@@ -340,7 +350,7 @@ describe('tavern store session recovery integration', () => {
       vi.mocked(pipeline.reviseRewriteChapter).mockResolvedValue({ content: '更好的正文', tokens: 10 });
       vi.mocked(pipeline.auditRewriteChapter).mockResolvedValue({ issues: [], score: 95, passed: true, tokens: 10 });
       expect(await useTavernStore.getState().reviseNovelChapter(id, chapter.id)).toMatchObject({ adopted: true });
-      await enqueueNovelWrite(id, async () => undefined);
+      await waitForNovelCommands(id); await waitForDatabaseWrites();
       expect(raw.prepare('SELECT content FROM chapters WHERE id = ?').get(chapter.id)?.content).toBe('更好的正文');
       expect(getNovel().chapterBackups?.[0].content).toBe('原稿');
 
@@ -357,7 +367,7 @@ describe('tavern store session recovery integration', () => {
       });
       vi.mocked(pipeline.auditRewriteChapter).mockResolvedValue({ issues: [], score: 100, passed: true, tokens: 10 });
       await expect(useTavernStore.getState().reviseNovelChapter(id, chapter.id)).rejects.toThrow('修订期间章节已被修改');
-      await enqueueNovelWrite(id, async () => undefined);
+      await waitForNovelCommands(id); await waitForDatabaseWrites();
       expect(getNovel().chapters?.[0].content).toBe('用户刚写的新稿');
       expect(raw.prepare('SELECT content FROM chapters WHERE id = ?').get(chapter.id)?.content).toBe('用户刚写的新稿');
       const currentNovel = getNovel();
@@ -371,7 +381,7 @@ describe('tavern store session recovery integration', () => {
       await expect(useTavernStore.getState().reviseNovelChapter(id, chapter.id)).rejects.toThrow('作品设定或前文已变化');
       expect(getNovel().chapters?.[0].content).toBe('用户刚写的新稿');
     } finally {
-      for (const novel of useTavernStore.getState().novels) await enqueueNovelWrite(novel.id, async () => undefined);
+      for (const novel of useTavernStore.getState().novels) await waitForNovelCommands(novel.id); await waitForDatabaseWrites();
       useTavernStore.setState({ databaseMode: 'pending' });
       raw.close();
     }
@@ -398,7 +408,6 @@ describe('tavern store session recovery integration', () => {
     };
     await migrateDatabase(dbRef.current);
     const { useTavernStore } = await import('./tavern-store');
-    const { enqueueNovelWrite } = await import('@/db/novel-write-repository');
     const { loadNovelStateDocuments } = await import('@/db/repositories/novel-state-documents');
     const template = useTavernStore.getState().novels[0];
     useTavernStore.setState({ databaseMode: 'sqlite' });
@@ -407,7 +416,7 @@ describe('tavern store session recovery integration', () => {
       summary: '原摘要', goal: '原目标', status: 'final' as const, createdAt: 'now', updatedAt: 'now',
     };
     const id = useTavernStore.getState().createNovel({
-      ...template, name: '章节回退测试', chapters: [chapter], chapterBackups: [], quickTravel: undefined,
+      ...template, name: '章节回退测试', chapters: [chapter], chapterBackups: [],
     });
     const getNovel = () => useTavernStore.getState().novels.find((item) => item.id === id)!;
     try {
@@ -428,7 +437,7 @@ describe('tavern store session recovery integration', () => {
         title: chapter.title, content: chapter.content, summary: chapter.summary, goal: chapter.goal, status: 'draft',
       });
       expect(getNovel().canonRevision).toBe(7);
-      await enqueueNovelWrite(id, async () => undefined);
+      await waitForNovelCommands(id); await waitForDatabaseWrites();
       const stored = raw.prepare('SELECT title, content, status, json_extra FROM chapters WHERE id = ?').get(chapter.id)!;
       expect(stored).toMatchObject({ title: chapter.title, content: chapter.content, status: 'draft' });
       expect(JSON.parse(String(stored.json_extra))).toMatchObject({ summary: chapter.summary, goal: chapter.goal });
@@ -449,7 +458,7 @@ describe('tavern store session recovery integration', () => {
         title: '旧备份', content: '旧正文', summary: chapter.summary, goal: chapter.goal, status: 'draft',
       });
     } finally {
-      for (const novel of useTavernStore.getState().novels) await enqueueNovelWrite(novel.id, async () => undefined);
+      for (const novel of useTavernStore.getState().novels) await waitForNovelCommands(novel.id); await waitForDatabaseWrites();
       useTavernStore.setState({ databaseMode: 'pending' });
       raw.close();
     }

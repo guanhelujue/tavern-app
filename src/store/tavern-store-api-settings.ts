@@ -170,7 +170,7 @@ export function normalizeGenerationSettings(
   return {
     temperature:
       typeof settings?.temperature === 'number' && Number.isFinite(settings.temperature)
-        ? settings.temperature
+        ? Math.min(2, Math.max(0, settings.temperature))
         : defaultGenerationSettings.temperature,
     maxTokens,
     thinkingDisabled:
@@ -273,7 +273,7 @@ export function resolveApiSettings(
   const activeProvider = getActiveProvider(providers);
 
   if (!activeProvider) {
-    throw new Error('请先在系统设置中添加至少一个模型厂商。');
+    throw new Error('请先在设置中添加至少一个模型厂商。');
   }
 
   let preferredModelId = preference?.preferredModelId?.trim() || '';
@@ -355,7 +355,7 @@ export function resolveApiSettings(
 
   return {
     baseUrl: resolvedProvider.baseUrl,
-    apiKey: resolvedProvider.apiKey,
+    apiKey: resolvedProvider.auth === 'none' ? '' : resolvedProvider.apiKey,
     model: resolvedModel,
     providerId: resolvedProvider.id,
     providerName: resolvedProvider.name,
@@ -403,7 +403,11 @@ export function resolveAgentApiSettings(
 
   return resolveApiSettings(providers, normalized, {
     purpose: isNarrator ? 'chat' : isCollaborationAgent ? 'collaboration' : 'utility',
-    task: isNarrator ? 'chat' : agentId === 'memory' ? 'memory' : agentId === 'character' ? 'character' : agentId === 'editor' ? 'review' : 'outline',
+    // memory and the old chat lane are no longer selectable task routes. They
+    // inherit their purpose lane defaults instead.
+    ...(isNarrator || agentId === 'memory'
+      ? {}
+      : { task: agentId === 'character' ? 'character' : agentId === 'editor' ? 'review' : 'outline' }),
   });
 }
 

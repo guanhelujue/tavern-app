@@ -1,3 +1,4 @@
+import { runDatabaseWrite } from '@/db/transaction';
 import type { SQLiteDatabase } from 'expo-sqlite';
 
 import type { MessageRow } from '@/db/types';
@@ -34,30 +35,12 @@ export async function upsertMessage(db: SQLiteDatabase, row: MessageRow) {
 }
 
 
-async function inTransaction<T>(db: SQLiteDatabase, task: (transaction: SQLiteDatabase) => Promise<T>) {
-  const exclusive = db as SQLiteDatabase & {
-    withExclusiveTransactionAsync?: (callback: (transaction: SQLiteDatabase) => Promise<void>) => Promise<void>;
-  };
-  if (typeof exclusive.withExclusiveTransactionAsync === 'function') {
-    let result!: T;
-    await exclusive.withExclusiveTransactionAsync(async (transaction) => {
-      result = await task(transaction);
-    });
-    return result;
-  }
-  if (typeof db.withTransactionAsync === 'function') {
-    let result!: T;
-    await db.withTransactionAsync(async () => {
-      result = await task(db);
-    });
-    return result;
-  }
-  return task(db);
-}
-
 /** Append a message exactly once and allocate its sequence in SQLite. */
 export async function appendMessage(db: SQLiteDatabase, row: AppendMessageInput) {
-  return inTransaction(db, async (transaction) => {
+  return runDatabaseWrite(db, (tx) => appendMessageInTransaction(tx, row));
+}
+
+export async function appendMessageInTransaction(transaction: SQLiteDatabase, row: AppendMessageInput) {
     const existing = await transaction.getFirstAsync<Pick<MessageRow, 'id' | 'sequenceNo'>>(
       'SELECT id, sequence_no AS sequenceNo FROM messages WHERE id = ?',
       row.id,
@@ -72,7 +55,6 @@ export async function appendMessage(db: SQLiteDatabase, row: AppendMessageInput)
     const sequenceNo = Number(next?.sequenceNo ?? 0);
     await upsertMessage(transaction, { ...row, sequenceNo });
     return sequenceNo;
-  });
 }
 
 export async function getMessageById(db: SQLiteDatabase, messageId: string) {
@@ -158,7 +140,7 @@ export async function listMessagePage(
   );
 }
 
-/** World-scoped message paging used by quick-travel novels. */
+/** Reads a single stored conversation history. */
 export async function listMessagePageByWorld(
   db: SQLiteDatabase,
   novelId: string,

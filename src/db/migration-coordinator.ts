@@ -1,11 +1,12 @@
 import { Platform } from 'react-native';
 
 import { getAppDatabase } from '@/db/database';
-import { backupLegacyStore, importLegacySnapshot, type LegacyImportReport } from '@/db/legacy-import';
-import { countNovels } from '@/db/repositories/novels';
+import { backupLegacyStores, importLegacySnapshotInTransaction, type LegacyImportReport } from '@/db/legacy-import';
+import { runDatabaseWrite } from '@/db/transaction';
+import { validateLegacyEntities } from '@/db/legacy-migration-plan';
 import type { MigrationMarkerRow, MigrationMarkerStatus } from '@/db/types';
 
-export const LEGACY_MIGRATION_MARKER_ID = 'legacy-async-storage-v1';
+export const LEGACY_MIGRATION_MARKER_ID = 'native-novel-repository-v1';
 
 export type MigrationCoordinatorResult = {
   status: MigrationMarkerStatus | 'web-fallback';
@@ -54,41 +55,12 @@ async function writeMarker(
   );
 }
 
-async function validateImport(
-  db: Awaited<ReturnType<typeof getAppDatabase>>,
-  report: Omit<LegacyImportReport, 'backupUri'>,
-) {
-  const novels = await countNovels(db);
-
-  // The repository count APIs are novel-scoped. Validate the global minimum
-  // with direct aggregate queries so a retry can safely coexist with old rows.
-  const totals = await Promise.all([
-    db.getFirstAsync<{ count: number }>('SELECT COUNT(*) AS count FROM messages'),
-    db.getFirstAsync<{ count: number }>('SELECT COUNT(*) AS count FROM chapters'),
-    db.getFirstAsync<{ count: number }>('SELECT COUNT(*) AS count FROM memories'),
-  ]);
-  const actual = {
-    novels,
-    messages: Number(totals[0]?.count ?? 0),
-    chapters: Number(totals[1]?.count ?? 0),
-    memories: Number(totals[2]?.count ?? 0),
-  };
-  const valid =
-    actual.novels >= report.novels &&
-    actual.messages >= report.messages &&
-    actual.chapters >= report.chapters &&
-    actual.memories >= report.memories;
-  if (!valid) {
-    throw new Error(
-      `Legacy migration validation failed: expected at least ${JSON.stringify({
-        novels: report.novels,
-        messages: report.messages,
-        chapters: report.chapters,
-        memories: report.memories,
-      })}, got ${JSON.stringify(actual)}`,
-    );
-  }
-  return actual;
+export async function validateImport(db: Awaited<ReturnType<typeof getAppDatabase>>, report: LegacyImportReport) {
+  await validateLegacyEntities(db, report.manifest, report.preservedSnapshots);
+  const invalid = await db.getFirstAsync<{ id: string }>(
+    "SELECT id FROM novels WHERE aggregate_schema_version < 1 OR json_valid(json_extra) = 0 OR json_extract(json_extra, '$.schema') != 'novel-metadata-v3' OR json_extract(json_extra, '$.schema') IS NULL LIMIT 1");
+  if (invalid) throw new Error('迁移验证失败：作品聚合不完整 ' + invalid.id);
+  return report.sourceCounts;
 }
 
 function parseReport(reportJson: string | null | undefined) {
@@ -107,7 +79,7 @@ function parseReport(reportJson: string | null | undefined) {
  * observable and can be retried; the legacy AsyncStorage value is never
  * deleted by this coordinator.
  */
-export async function runMigrationCoordinator(): Promise<MigrationCoordinatorResult> {
+async function migrate(): Promise<MigrationCoordinatorResult> {
   if (Platform.OS === 'web') {
     return { status: 'web-fallback' };
   }
@@ -119,37 +91,41 @@ export async function runMigrationCoordinator(): Promise<MigrationCoordinatorRes
   }
 
   const startedAt = nowIso();
-  await writeMarker(db, {
+  await runDatabaseWrite(db, (tx) => writeMarker(tx, {
     status: 'running',
     sourceVersion: 1,
     startedAt,
     completedAt: null,
     errorMessage: null,
-  });
+  }));
 
   try {
-    const backup = await backupLegacyStore();
-    const imported = await importLegacySnapshot(db, backup.raw);
-    const totals = await validateImport(db, imported);
-    const report = { ...imported, backupUri: backup.backupUri, totals };
-    await writeMarker(db, {
-      status: 'validated',
-      sourceVersion: 1,
-      startedAt,
-      completedAt: nowIso(),
-      errorMessage: null,
-      reportJson: JSON.stringify(report),
+    const backup = await backupLegacyStores();
+    const result = await runDatabaseWrite(db, async (transaction) => {
+      const imported = await importLegacySnapshotInTransaction(transaction, backup.raw, backup.sqliteRaw?.trim() ? backup.asyncRaw ?? '' : '');
+      const totals = await validateImport(transaction, imported);
+      const report = { ...imported, backupUri: backup.backupUri, backupUris: backup.backupUris, totals };
+      await writeMarker(transaction, { status: 'validated', sourceVersion: 1, startedAt, completedAt: nowIso(), errorMessage: null, reportJson: JSON.stringify(report) });
+      return { imported, report };
     });
-    return { status: 'validated', report };
+    return { status: 'validated', report: result.report };
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : String(error);
-    await writeMarker(db, {
+    await runDatabaseWrite(db, (tx) => writeMarker(tx, {
       status: 'failed',
       sourceVersion: 1,
       startedAt,
       completedAt: null,
       errorMessage,
-    });
+    }));
     throw new Error(`Legacy migration failed and is retryable: ${errorMessage}`);
   }
+}
+
+let running: Promise<MigrationCoordinatorResult> | undefined;
+export function runMigrationCoordinator(): Promise<MigrationCoordinatorResult> {
+  if (running) return running;
+  const operation = migrate(); running = operation;
+  void operation.then(() => { running = undefined; }, () => { running = undefined; });
+  return operation;
 }

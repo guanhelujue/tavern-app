@@ -1,4 +1,5 @@
 import type { ChatSessionExportBundle } from '@/utils/chat-session-io';
+import { buildAtlasMapSourceHash } from '@/domain/novel-knowledge/atlas-maps';
 
 /** Restore a portable backup as a new book, never merge two canonical histories. */
 export function copyNovelBackup(bundle: ChatSessionExportBundle, suffix = false): ChatSessionExportBundle {
@@ -19,6 +20,11 @@ export function copyNovelBackup(bundle: ChatSessionExportBundle, suffix = false)
   };
   for (const chapter of bundle.novel?.chapters ?? []) add(chapter.id);
   for (const backup of bundle.novel?.chapterBackups ?? []) add(backup.id);
+  // Lore ids are referenced by map targets, collection ids, and atlas pins.
+  // Register them together so a copied book cannot retain dangling references.
+  registerCollection(bundle.novel?.loreCollections, 'loreCollections');
+  registerCollection(bundle.novel?.loreEntries, 'loreEntries');
+  registerCollection(bundle.novel?.loreMaps, 'loreMaps');
   for (const key of [
     'novelForecasts', 'novelContinuationPlans', 'novelBranches', 'novelStorySnapshots',
     'novelGenerationJobs', 'novelRewriteAudits', 'audits',
@@ -61,9 +67,50 @@ export function copyNovelBackup(bundle: ChatSessionExportBundle, suffix = false)
     return value;
   };
   const copy = remap(bundle) as ChatSessionExportBundle;
+  if (copy.novel?.loreMaps?.length) {
+    const originalIds = new Set((bundle.novel?.loreEntries ?? []).map((entry) => entry.id));
+    const originalMapIds = new Set((bundle.novel?.loreMaps ?? []).map((map) => map.id));
+    const replacements = [...ids.entries()]
+      .filter(([from]) => originalIds.has(from))
+      .sort((left, right) => right[0].length - left[0].length);
+    const transformedMaps = copy.novel.loreMaps.map((map) => {
+      let prompt = map.prompt;
+      for (const [from, to] of replacements) {
+        // Only rewrite the explicit anchor syntax emitted by atlas prompts.
+        prompt = prompt.replace(new RegExp(`(档案ID\\s*)${escapeRegExp(from)}(?=\\b)`, 'g'), `$1${to}`);
+      }
+      for (const [from, to] of ids) {
+        if (!originalMapIds.has(from)) continue;
+        prompt = prompt.split(`atlas-parent:${from}`).join(`atlas-parent:${to}`);
+      }
+      const uri = map.uri.replace(/^atlas-parent:([^/?#]+)$/i, (_marker, id: string) => `atlas-parent:${ids.get(id) ?? id}`);
+      const next = { ...map, uri, prompt };
+      return next;
+    });
+    copy.novel.loreMaps = transformedMaps;
+    const novel = copy.novel;
+    const byId = new Map(transformedMaps.map(map => [map.id, map]));
+    const visited = new Set<string>();
+    function refreshMapHash(map: typeof transformedMaps[number]) {
+      if (visited.has(map.id)) return;
+      visited.add(map.id);
+      const parent = map.parentMapId && byId.get(map.parentMapId);
+      if (parent) refreshMapHash(parent);
+      try {
+        map.sourceHash = buildAtlasMapSourceHash(novel, map.target, map.scale, map.parentMapId);
+      } catch {
+        // A historical attachment with a deleted target has no live source to hash.
+      }
+    }
+    transformedMaps.forEach(refreshMapHash);
+  }
   for (const job of copy.novel?.novelGenerationJobs ?? []) {
     if (job.status === 'running') job.status = 'paused';
   }
   if (copy.novel && suffix) copy.novel.name = `${copy.novel.name}（导入副本）`;
   return copy;
+}
+
+function escapeRegExp(value: string) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }

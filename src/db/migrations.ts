@@ -3,7 +3,7 @@ import type { SQLiteDatabase } from 'expo-sqlite';
 import type { DatabaseMigrationReport } from '@/db/types';
 
 export const DATABASE_NAME = 'tavern-v1.db';
-export const DATABASE_VERSION = 16;
+export const DATABASE_VERSION = 19;
 
 async function readUserVersion(db: SQLiteDatabase) {
   const row = await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version');
@@ -627,6 +627,93 @@ async function migrateToV16(db: SQLiteDatabase) {
   await db.execAsync('PRAGMA user_version = 16');
 }
 
+async function migrateToV17(db: SQLiteDatabase) {
+  await db.execAsync(`
+    CREATE TABLE IF NOT EXISTS novel_lore_entries (
+      id TEXT NOT NULL,
+      novel_id TEXT NOT NULL REFERENCES novels(id) ON DELETE CASCADE,
+      content_json TEXT NOT NULL,
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY(novel_id, id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_novel_lore_entries_novel_order ON novel_lore_entries(novel_id, sort_order);
+    CREATE TABLE IF NOT EXISTS novel_lore_maps (
+      id TEXT NOT NULL,
+      novel_id TEXT NOT NULL REFERENCES novels(id) ON DELETE CASCADE,
+      content_json TEXT NOT NULL,
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY(novel_id, id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_novel_lore_maps_novel_order ON novel_lore_maps(novel_id, sort_order);
+  `);
+  // Migrate legacy JSON arrays inside SQLite so the oversized json_extra row
+  // never crosses the JS/SQLite cursor boundary. json_each is a streaming
+  // virtual table and safely handles old books with thousands of entries.
+  await db.execAsync(`
+    INSERT OR IGNORE INTO novel_lore_entries (id, novel_id, content_json, sort_order)
+      SELECT COALESCE(NULLIF(trim(json_extract(item.value, '$.id')), ''), 'lore-legacy-' || item.key),
+             novels.id, item.value, item.key
+      FROM novels, json_each(CASE WHEN json_valid(novels.json_extra) THEN novels.json_extra ELSE '{}' END, '$.loreEntries') AS item
+      WHERE json_valid(novels.json_extra) AND item.type = 'object';
+    INSERT OR IGNORE INTO novel_lore_maps (id, novel_id, content_json, sort_order)
+      SELECT json_extract(item.value, '$.id'), novels.id, item.value, item.key
+      FROM novels, json_each(CASE WHEN json_valid(novels.json_extra) THEN COALESCE(json_extract(novels.json_extra, '$.loreMaps'), '[]') ELSE '[]' END) AS item
+      WHERE json_valid(novels.json_extra) AND json_extract(item.value, '$.id') IS NOT NULL;
+    UPDATE novels
+      SET json_extra = json_set(json_remove(json_extra, '$.loreEntries', '$.loreMaps'), '$.loreStorage',
+        CASE WHEN json_type(json_extra, '$.loreEntries') = 'array' AND json_type(json_extra, '$.loreMaps') = 'array' THEN 'tables'
+             WHEN json_type(json_extra, '$.loreEntries') = 'array' THEN 'entries' ELSE 'maps' END)
+      WHERE json_valid(json_extra)
+        AND (json_type(json_extra, '$.loreEntries') = 'array' OR json_type(json_extra, '$.loreMaps') = 'array');
+  `);
+  await db.execAsync(`
+    UPDATE novel_import_journal
+      SET metadata_json = json_set(json_remove(metadata_json, '$.loreEntries', '$.loreMaps'), '$.nativeLoreInDatabase', json('true'))
+      WHERE json_valid(metadata_json) AND novel_id IN (
+        SELECT id FROM novels WHERE json_valid(json_extra) AND json_extract(json_extra, '$.loreStorage') = 'tables'
+      );
+  `);
+  await db.execAsync('PRAGMA user_version = 17');
+}
+
+async function migrateToV18(db: SQLiteDatabase) {
+  await db.execAsync(`CREATE TABLE IF NOT EXISTS novel_workspace_documents (
+    novel_id TEXT NOT NULL REFERENCES novels(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    scope_id TEXT NOT NULL DEFAULT '',
+    content_json TEXT NOT NULL,
+    PRIMARY KEY(novel_id, kind, scope_id)
+  );`);
+  for (const statement of [
+    'ALTER TABLE novels ADD COLUMN aggregate_schema_version INTEGER NOT NULL DEFAULT 0',
+    'ALTER TABLE novels ADD COLUMN storage_revision INTEGER NOT NULL DEFAULT 0',
+  ]) {
+    try { await db.execAsync(statement); }
+    catch (error) {
+      if (!String(error).toLowerCase().includes('duplicate column')) throw error;
+    }
+  }
+  await db.execAsync('PRAGMA user_version = 18');
+}
+
+async function migrateToV19(db: SQLiteDatabase) {
+  // Entity/alias/state shadow projections belonged exclusively to the retired
+  // full-book consistency workspace. Canonical story events, facts, and the
+  // generation-backed story projection remain intact.
+  await db.execAsync(`
+    DELETE FROM audit_outbox WHERE job_type IN ('scene-consistency-audit', 'volume-consistency-audit');
+    DROP TABLE IF EXISTS entity_redirects;
+    DROP TABLE IF EXISTS plot_thread_versions;
+    DROP TABLE IF EXISTS hook_versions;
+    DROP TABLE IF EXISTS world_fact_versions;
+    DROP TABLE IF EXISTS character_state_versions;
+    DROP TABLE IF EXISTS entity_merge_candidates;
+    DROP TABLE IF EXISTS entity_aliases;
+    DROP TABLE IF EXISTS story_entities;
+  `);
+  await db.execAsync('PRAGMA user_version = 19');
+}
+
 async function runMigrationTransaction<T>(db: SQLiteDatabase, task: () => Promise<T>) {
   if (typeof db.withTransactionAsync === 'function') {
     let result!: T;
@@ -722,6 +809,18 @@ export async function migrateDatabase(db: SQLiteDatabase): Promise<DatabaseMigra
   if (fromVersion < 16) {
     await runMigrationTransaction(db, () => migrateToV16(db));
     appliedVersions.push(16);
+  }
+  if (fromVersion < 17) {
+    await runMigrationTransaction(db, () => migrateToV17(db));
+    appliedVersions.push(17);
+  }
+  if (fromVersion < 18) {
+    await runMigrationTransaction(db, () => migrateToV18(db));
+    appliedVersions.push(18);
+  }
+  if (fromVersion < 19) {
+    await runMigrationTransaction(db, () => migrateToV19(db));
+    appliedVersions.push(19);
   }
 
   return {

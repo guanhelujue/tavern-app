@@ -66,6 +66,18 @@ function wait(ms: number, signal?: AbortSignal) {
   });
 }
 
+export async function isComfyReady(baseUrl: string, headers: Record<string, string>, signal?: AbortSignal,
+  fetchImpl: typeof fetch = globalThis.fetch, debugTrace?: ImageRequestTrace) {
+  let result;
+  try { result = await requestJson(`${baseUrl}/system_stats`, { headers }, fetchImpl, signal, 5000, debugTrace); }
+  catch { checkAbort(signal); return false; }
+  if (!result.ok) throw new Error(`ComfyUI 返回 HTTP ${result.status}，请检查图像接口地址与权限。`);
+  if (typeof asRecord(result.data.system).comfyui_version !== 'string') {
+    throw new Error('该地址返回的不是 ComfyUI 状态，请检查地址和端口。');
+  }
+  return true;
+}
+
 /** Readiness only: no model weights or image jobs are loaded by this operation. */
 export async function ensureLocalComfyReady({
   baseUrl, headers = {}, fetchImpl = globalThis.fetch, signal, onProgress,
@@ -86,16 +98,7 @@ export async function ensureLocalComfyReady({
   checkAbort(signal);
   const root = baseUrl.trim().replace(/\/+$/, '');
   const bridgeUrl = new URL(LAUNCHER_PATH, pageUrl).href;
-  async function isReady() {
-    let result;
-    try { result = await requestJson(`${root}/system_stats`, { headers }, fetchImpl, signal, 3000, debugTrace); }
-    catch { checkAbort(signal); return false; }
-    if (!result.ok) throw new Error(`本地 ComfyUI 返回 HTTP ${result.status}，请检查图像接口地址与权限。`);
-    if (typeof asRecord(result.data.system).comfyui_version !== 'string') {
-      throw new Error('8188 端口返回的不是 ComfyUI 状态，请检查本地图像接口。');
-    }
-    return true;
-  }
+  const isReady = () => isComfyReady(root, headers, signal, fetchImpl, debugTrace);
   onProgress?.({ phase: 'starting', message: '检查本地 ComfyUI 服务…' });
   if (await isReady()) return true;
 

@@ -2,11 +2,13 @@ import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { constants as osConstants, setPriority } from 'node:os';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const artifactsDir = resolve(root, '.full-test-artifacts');
 const reportPath = join(artifactsDir, 'report.json');
 const clean = process.argv.includes('--clean');
+const lowImpact = process.argv.includes('--low-impact');
 
 if (clean && existsSync(artifactsDir)) {
   const relative = dirname(artifactsDir) === root ? artifactsDir.slice(root.length + 1) : '';
@@ -59,6 +61,7 @@ function run(name, executable, args, extraEnv = {}) {
       env: { ...process.env, CI: '1', ...extraEnv },
       windowsHide: true,
     });
+    if (lowImpact && child.pid) setPriority(child.pid, osConstants.priority.PRIORITY_BELOW_NORMAL);
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (chunk) => { stdout += chunk; });
@@ -77,12 +80,13 @@ function run(name, executable, args, extraEnv = {}) {
 await run('expo-dependency-compatibility', cli.expo, ['install', '--check']);
 await run('typescript', cli.tsc, ['--noEmit']);
 await run('lint', cli.expo, ['lint', '--max-warnings=0']);
-await run('vitest', cli.vitest, ['run']);
+await run('vitest', cli.vitest, ['run', ...(lowImpact ? ['--maxWorkers=1', '--no-file-parallelism'] : [])]);
 
 for (const platform of ['web', 'android', 'ios']) {
   const outputDir = join(artifactsDir, 'export', platform);
   mkdirSync(outputDir, { recursive: true });
   const args = ['export', '--platform', platform, '--output-dir', outputDir];
+  if (lowImpact) args.push('--max-workers', '1');
   if (clean) args.push('--clear');
   await run(`expo-export-${platform}`, cli.expo, args);
 }
@@ -91,6 +95,7 @@ const report = {
   startedAt,
   finishedAt: new Date().toISOString(),
   clean,
+  lowImpact,
   root,
   passed: results.every((result) => result.exitCode === 0),
   steps: results,

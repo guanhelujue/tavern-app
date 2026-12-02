@@ -15,7 +15,7 @@ const dossierSource = readFileSync(
 );
 const modalSource = readFileSync(
   fileURLToPath(
-    new URL('../../components/novel-create/NovelCastCharacterModal.tsx', import.meta.url),
+    new URL('./NovelCastCharacterModal.tsx', import.meta.url),
   ),
   'utf8',
 );
@@ -34,12 +34,12 @@ const dossierTypeSource = readFileSync(
   'utf8',
 );
 const settingsSource = readFileSync(
-  fileURLToPath(new URL('../../app/(tabs)/novel-settings.tsx', import.meta.url)),
+  fileURLToPath(new URL('../settings/SettingsScreen.tsx', import.meta.url)),
   'utf8',
 );
 const knowledgeSource = readFileSync(
   fileURLToPath(
-    new URL('../../app/novel/knowledge/characters/[novelId].tsx', import.meta.url),
+    new URL('./CharacterDossierScreen.tsx', import.meta.url),
   ),
   'utf8',
 );
@@ -114,8 +114,8 @@ describe('character dossier v2 UI contract', () => {
   });
 
   it('shows non-destructive consistency diagnostics before saving', () => {
-    expect(modalSource).toContain('CONSISTENCY SCAN');
-    expect(modalSource).toContain('仅提示，不会自动覆盖你的设定。');
+    expect(modalSource).toContain('一致性提示');
+    expect(modalSource).toContain('{diagnostic.message}');
   });
 
   it('keeps page-navigation buttons on web and removes them from the native header', () => {

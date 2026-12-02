@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { DEFAULT_NSFW_CHARACTER_CREATE_PROMPT, DEFAULT_NSFW_PROMPT } from '../../constants/content-scale';
+import { DEFAULT_NSFW_CHARACTER_CREATE_PROMPT } from '../../constants/content-scale';
 
 import {
   buildCharacterGenerationSystemPrompt,
@@ -39,7 +39,7 @@ describe('character dossier v2 generation prompt', () => {
       'breastsAndBody', 'vulva', 'vagina', 'sexualResponse', 'intimacyProfile']) {
       expect(DEFAULT_NSFW_CHARACTER_CREATE_PROMPT).toContain(field);
     }
-    expect(prompt).not.toContain(DEFAULT_NSFW_PROMPT);
+    expect(prompt).not.toContain('【成人内容写作协议】');
   });
 
 });

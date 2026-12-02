@@ -1,3 +1,5 @@
+import { runNovelRequest } from './novel-coordinator';
+import { deleteWebBiographies, readWebBiographies, writeWebBiographies, migrateWebBiographyCollections, replaceWebBiographyCollections } from './web-novel-repository';
 import { Platform } from 'react-native';
 
 import { getAppDatabase } from '@/db/database';
@@ -8,6 +10,7 @@ import {
   replaceCharacterBiographies,
 } from '@/db/repositories/character-biographies';
 import { ensureNovelExists } from '@/db/repositories/novels';
+import { runDatabaseWrite } from '@/db/transaction';
 import { createIndexedDbStateStorage } from '@/services/novel-persistence-gate';
 import type { NovelCharacterBiography } from '@/types/tavern';
 
@@ -18,19 +21,23 @@ type BiographyOwner = {
 
 const WEB_KEY_PREFIX = 'character-biographies-v1';
 const webStorage = Platform.OS === 'web' ? createIndexedDbStateStorage() : null;
-const webNovelWriteQueues = new Map<string, Promise<void>>();
-
-function enqueueWebNovelWrite(novelId: string, task: () => Promise<void>) {
-  const previous = webNovelWriteQueues.get(novelId) ?? Promise.resolve();
-  const next = previous.catch(() => undefined).then(task);
-  const settled = next.then(() => undefined, () => undefined);
-  webNovelWriteQueues.set(novelId, settled);
-  void settled.finally(() => {
-    if (webNovelWriteQueues.get(novelId) === settled) {
-      webNovelWriteQueues.delete(novelId);
+const migrations = new Map<string, Promise<void>>();
+function migrateWebCollections(novelId: string, characterId?: string) {
+  const running = migrations.get(novelId);
+  if (running) return running;
+  const task = (async () => {
+    const index = await readWebIndex(novelId);
+    const ids = [...new Set([...index, ...(characterId ? [characterId] : [])])];
+    const collections: Record<string, NovelCharacterBiography[]> = {};
+    for (const id of ids) {
+      const raw = await webStorage!.getItem(ownerKey({ novelId, characterId: id }));
+      if (raw) collections[id] = normalizeCharacterBiographies(JSON.parse(raw));
     }
-  });
-  return next;
+    await migrateWebBiographyCollections(novelId, collections);
+  })();
+  migrations.set(novelId, task);
+  void task.catch(() => { migrations.delete(novelId); });
+  return task;
 }
 
 function ownerKey({ novelId, characterId }: BiographyOwner) {
@@ -80,93 +87,64 @@ async function readWebIndex(novelId: string): Promise<string[]> {
       ? parsed.filter((item): item is string => typeof item === 'string' && Boolean(item.trim()))
       : [];
   } catch {
-    return [];
-  }
-}
-
-async function writeWebIndex(novelId: string, characterIds: string[]) {
-  const unique = [...new Set(characterIds.map((item) => item.trim()).filter(Boolean))];
-  if (unique.length) {
-    await webStorage?.setItem(novelIndexKey(novelId), JSON.stringify(unique));
-  } else {
-    await webStorage?.removeItem(novelIndexKey(novelId));
+    throw new Error(`作品 ${novelId} 的旧小传索引已损坏。`);
   }
 }
 
 export async function loadCharacterBiographies(
   owner: BiographyOwner,
 ): Promise<NovelCharacterBiography[]> {
+  return runNovelRequest(owner.novelId, 'biographies', async () => {
   if (Platform.OS === 'web') {
-    const raw = await webStorage?.getItem(ownerKey(owner));
-    if (!raw) return [];
-    try {
-      return normalizeCharacterBiographies(JSON.parse(raw));
-    } catch {
-      return [];
-    }
+    await migrateWebCollections(owner.novelId, owner.characterId);
+    return (await readWebBiographies(owner.novelId, owner.characterId)) ?? [];
   }
   const db = await getAppDatabase();
   return normalizeCharacterBiographies(
     await listCharacterBiographies(db, owner.novelId, owner.characterId),
   );
+
+  });
 }
 
 export async function saveCharacterBiographies(
   owner: BiographyOwner,
   value: unknown,
 ): Promise<void> {
+  return runNovelRequest(owner.novelId, 'biographies', async () => {
   const entries = normalizeCharacterBiographies(value);
   if (Platform.OS === 'web') {
-    return enqueueWebNovelWrite(owner.novelId, async () => {
-      const index = await readWebIndex(owner.novelId);
-      if (entries.length) {
-        await webStorage?.setItem(ownerKey(owner), JSON.stringify(entries));
-        await writeWebIndex(owner.novelId, [...index, owner.characterId]);
-      } else {
-        await webStorage?.removeItem(ownerKey(owner));
-        await writeWebIndex(owner.novelId, index.filter((id) => id !== owner.characterId));
-      }
-    });
+    await migrateWebCollections(owner.novelId, owner.characterId);
+    return writeWebBiographies(owner.novelId, owner.characterId, entries);
   }
   const db = await getAppDatabase();
-  await ensureNovelExists(db, owner.novelId);
-  const write = async () => replaceCharacterBiographies(
-    db,
-    owner.novelId,
-    owner.characterId,
-    entries,
-  );
-  if (typeof db.withTransactionAsync === 'function') {
-    await db.withTransactionAsync(write);
-  } else {
-    await write();
-  }
+  await runDatabaseWrite(db, async (transaction) => {
+    await ensureNovelExists(transaction, owner.novelId);
+    await replaceCharacterBiographies(transaction, owner.novelId, owner.characterId, entries);
+  });
+
+  });
 }
 
 export async function deleteCharacterBiographyCollection(owner: BiographyOwner): Promise<void> {
+  return runNovelRequest(owner.novelId, 'biographies', async () => {
   if (Platform.OS === 'web') {
-    return enqueueWebNovelWrite(owner.novelId, async () => {
-      const index = await readWebIndex(owner.novelId);
-      await webStorage?.removeItem(ownerKey(owner));
-      await writeWebIndex(owner.novelId, index.filter((id) => id !== owner.characterId));
-    });
+    await migrateWebCollections(owner.novelId, owner.characterId);
+    return deleteWebBiographies(owner.novelId, owner.characterId);
   }
   const db = await getAppDatabase();
-  await deleteCharacterBiographiesFromDatabase(db, owner.novelId, owner.characterId);
+  await runDatabaseWrite(db, (transaction) => deleteCharacterBiographiesFromDatabase(transaction, owner.novelId, owner.characterId));
+
+  });
 }
 
 export async function deleteNovelBiographyCollections(novelId: string): Promise<void> {
   if (Platform.OS === 'web') {
-    return enqueueWebNovelWrite(novelId, async () => {
-      const characterIds = await readWebIndex(novelId);
-      await Promise.all(characterIds.map((characterId) =>
-        webStorage?.removeItem(ownerKey({ novelId, characterId })),
-      ));
-      await webStorage?.removeItem(novelIndexKey(novelId));
-    });
+    await migrateWebCollections(novelId);
+    return deleteWebBiographies(novelId);
   }
   const db = await getAppDatabase();
-  await deleteNovelBiographiesFromDatabase(db, novelId);
+  await runDatabaseWrite(db, (transaction) => deleteNovelBiographiesFromDatabase(transaction, novelId));
 }
 
 export async function loadNovelBiographyCollections(
@@ -184,8 +162,18 @@ export async function replaceNovelBiographyCollections(
   novelId: string,
   collections: Record<string, NovelCharacterBiography[]> | undefined,
 ): Promise<void> {
-  await deleteNovelBiographyCollections(novelId);
-  for (const [characterId, entries] of Object.entries(collections ?? {})) {
-    await saveCharacterBiographies({ novelId, characterId }, entries);
+  return runNovelRequest(novelId, 'biographies', async () => {
+  if (Platform.OS === 'web') {
+    await migrateWebCollections(novelId);
+    return replaceWebBiographyCollections(novelId, collections ?? {});
   }
+  await runDatabaseWrite(await getAppDatabase(), async (tx) => {
+    await ensureNovelExists(tx, novelId);
+    await deleteNovelBiographiesFromDatabase(tx, novelId);
+    for (const [characterId, entries] of Object.entries(collections ?? {})) {
+      await replaceCharacterBiographies(tx, novelId, characterId, entries);
+    }
+  });
+
+  });
 }

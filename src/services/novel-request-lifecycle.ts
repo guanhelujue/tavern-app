@@ -3,6 +3,7 @@ import {
   resumeNovelPersistence,
   suspendNovelPersistence,
 } from '@/services/novel-persistence-gate';
+import { acquireNovelMutation, hasNovelMutation, registerNovelRequest } from './novel-coordinator';
 
 export type NovelRequestStatus = 'idle' | 'streaming' | 'cancelling' | 'error';
 export type NovelCommitStatus = 'idle' | 'pending' | 'committed' | 'commit_failed';
@@ -33,27 +34,27 @@ type ActiveNovelRequest = {
 };
 
 const activeRequests = new Map<string, ActiveNovelRequest>();
-const activeMutations = new Map<string, symbol>();
 
 /** Reserve a conversation before any awaited save/load/edit operation. */
 export function beginNovelMutation(novelId: string): (() => void) | null {
-  if (activeRequests.has(novelId) || activeMutations.has(novelId)) return null;
-  const token = Symbol(novelId);
-  activeMutations.set(novelId, token);
-  return () => { if (activeMutations.get(novelId) === token) activeMutations.delete(novelId); };
+  if (activeRequests.has(novelId)) return null;
+  return acquireNovelMutation(novelId);
 }
 
 export function isNovelMutationActive(novelId: string) {
-  return activeMutations.has(novelId);
+  return hasNovelMutation(novelId);
 }
 
 export function beginNovelRequest(novelId: string): NovelRequestLease | null {
-  if (activeRequests.has(novelId) || activeMutations.has(novelId)) {
+  if (activeRequests.has(novelId) || hasNovelMutation(novelId)) {
     return null;
   }
 
   const requestId = `novel-request-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const controller = new AbortController();
+  const releaseMutation = acquireNovelMutation(novelId);
+  if (!releaseMutation) return null;
+  const registered = registerNovelRequest(novelId, 'legacy', controller.signal);
   const entry: ActiveNovelRequest = { requestId, controller, commitStatus: 'pending' };
   activeRequests.set(novelId, entry);
   suspendNovelPersistence();
@@ -62,13 +63,15 @@ export function beginNovelRequest(novelId: string): NovelRequestLease | null {
   const release = () => {
     if (isCurrent()) {
       activeRequests.delete(novelId);
+      registered.release();
+      releaseMutation();
       resumeNovelPersistence();
     }
   };
 
   return {
     requestId,
-    signal: controller.signal,
+    signal: registered.signal,
     isCurrent,
     flushPersistence: flushPendingNovelPersistence,
     setCommitStatus: (status, error) => {
@@ -101,7 +104,8 @@ export function isNovelRequestAbortError(error: unknown): boolean {
     error.name === 'AbortError';
   return (
     isDomAbort ||
-    (error instanceof Error && /aborted|abort|取消/i.test(error.message))
+    (error instanceof Error &&
+      (error.name === 'AbortError' || /aborted|abort|取消/i.test(error.message)))
   );
 }
 

@@ -4,7 +4,7 @@ import { KeyboardAvoidingView, Platform, Pressable, StyleSheet, View } from 'rea
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { KeyboardAwareScrollView as ScrollView } from '@/components/ui/KeyboardAwareScrollView';
 
-import { NovelFormField } from '@/components/novel-create/NovelFormField';
+import { NovelFormField } from '@/components/ui/NovelFormField';
 import { MobilePageHeader, mobileStyles } from '@/components/mobile/MobileUI';
 import { TaskModelSelector } from '@/components/TaskModelSelector';
 import { ThemedText } from '@/components/themed-text';
@@ -35,8 +35,9 @@ function BlueprintField({
 
   return (
     <ThemedView type="surface" style={[styles.sectionCard, Platform.OS !== 'web' && { backgroundColor: 'transparent', padding: 0, gap: 24 }]}>
-      <NovelFormField label="世界名称" required editable={editable} value={blueprint.title} placeholder="给这个世界起个名字，也可以先用暂定名" onChangeText={(title) => edit({ title })} />
-      <NovelFormField label="世界内容" required editable={editable} multiline minHeight={200} value={blueprint.setting} placeholder="写下这个世界的背景、规则，或你想写的一段故事。暂时想到多少，就写多少。" onChangeText={(setting) => edit({ setting })} />
+      <NovelFormField label="作品名称" required editable={editable} value={blueprint.title} placeholder="可以先用暂定名" onChangeText={(title) => edit({ title })} />
+      <NovelFormField label="主线大纲" required={!blueprint.setting.trim()} editable={editable} multiline minHeight={240} value={blueprint.premise} placeholder="故事如何开始、逐步推进，最终走向哪里？" onChangeText={(premise) => edit({ premise, unparsed: false })} />
+      <NovelFormField label="世界内容（选填）" editable={editable} multiline minHeight={100} value={blueprint.setting} placeholder="已有的背景或规则" onChangeText={(setting) => edit({ setting })} />
     </ThemedView>
   );
 }
@@ -51,17 +52,20 @@ export default function NewNovelCreationScreen() {
   const sessionRef = useRef<CreationSession | null>(null);
   const transitionQueueRef = useRef<Promise<void>>(Promise.resolve());
   const editVersionRef = useRef(0);
+  const ideasAbortRef = useRef<AbortController | null>(null);
   const [busyAction, setBusyAction] = useState<'ideas' | 'commit' | null>(null);
 
   const creation = useMemo(() => createNovelCreation({
     drafts: asyncStorageCreationDrafts,
-    generateBlueprints: async (seed) => {
+    generateBlueprints: async (seed, signal) => {
       const apiSettings = resolveApiSettings(providers, generationSettings, { task: 'creation', purpose: 'utility' });
-      if (!apiSettings.apiKey.trim()) throw new Error('请先在系统设置中配置默认模型或辅助模型 Key。');
+      if (apiSettings.auth !== 'none' && !apiSettings.apiKey.trim()) throw new Error('请为“作品创建”选择已配置 API Key 的模型。');
       return generateBlueprintProposals({
         apiSettings,
         seed,
+        contentBans: useTavernStore.getState().contentStyleSettings.bans,
         maxTokens: generationSettings.novelCreateMaxTokens,
+        signal,
       });
     },
     commitNovel: (blueprint) => createNovel(buildLegacyNovelInput({
@@ -80,20 +84,8 @@ export default function NewNovelCreationScreen() {
       sessionRef.current = next;
       setSession(next);
     });
-    return () => { active = false; };
+    return () => { active = false; ideasAbortRef.current?.abort(); };
   }, [creation]));
-
-  async function openPlanning() {
-    try {
-      await transitionQueueRef.current;
-      const current = sessionRef.current;
-      if (!current) return;
-      await asyncStorageCreationDrafts.save(current);
-      router.push({ pathname: '/novel/planning', params: { kind: 'creation', creationId: current.id } } as Href);
-    } catch {
-      showAppAlert('草稿保存失败', '请重试后再进入创作对话。');
-    }
-  }
 
   function send(event: CreationEvent): Promise<void> {
     if (event.type === 'edit-seed' || event.type === 'edit-blueprint') {
@@ -129,10 +121,13 @@ export default function NewNovelCreationScreen() {
   }
 
   async function generateIdeas() {
+    const controller = new AbortController();
+    ideasAbortRef.current = controller;
     setBusyAction('ideas');
     try {
-      await send({ type: 'generate-ideas' });
+      await send({ type: 'generate-ideas', signal: controller.signal });
     } finally {
+      if (ideasAbortRef.current === controller) ideasAbortRef.current = null;
       setBusyAction(null);
     }
   }
@@ -146,7 +141,7 @@ export default function NewNovelCreationScreen() {
       const latest = sessionRef.current;
       if (!latest) return;
       const novelId = await creation.commit(latest);
-      router.replace(`/novel/workbench/${novelId}` as Href);
+      router.replace(`/novel/chapters/${novelId}` as Href);
     } catch (error) {
       showAppAlert('还不能创建', error instanceof Error ? error.message : '创建小说失败。');
     } finally {
@@ -164,13 +159,14 @@ export default function NewNovelCreationScreen() {
 
   const isSeed = session.step === 'seed';
   const isIdeas = session.step === 'ideas';
+  const isRawResponse = session.proposals.length > 0 && session.proposals.every((idea) => idea.unparsed);
   const activeBlueprint = session.step === 'blueprint' ? session.blueprint : undefined;
 
   return (
     <ThemedView decorated={Platform.OS === 'web'} style={styles.container}>
-      <SafeAreaView style={styles.safeArea} edges={['top', 'left', 'right']}>
+      <SafeAreaView style={styles.safeArea} edges={['top', 'left', 'right', 'bottom']}>
         <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : 'height'} style={styles.flex}>
-          {Platform.OS !== 'web' ? <MobilePageHeader title={activeBlueprint ? '创建作品' : '故事构思'} onBack={() => { if (router.canGoBack()) router.back(); else router.replace('/(tabs)/novels'); }} action={<ThemedText type="small" themeColor="textMuted">自动保存</ThemedText>} /> : null}
+          {Platform.OS !== 'web' ? <MobilePageHeader title={activeBlueprint ? '创建作品' : '主线大纲'} onBack={() => { if (router.canGoBack()) router.back(); else router.replace('/(tabs)/novels'); }} action={<ThemedText type="small" themeColor="textMuted">自动保存</ThemedText>} /> : null}
           <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={[styles.content, Platform.OS !== 'web' && mobileStyles.content]}>
             {Platform.OS === 'web' ? <View style={styles.topBar}>
               <Pressable accessibilityRole="button" onPress={() => {
@@ -182,17 +178,12 @@ export default function NewNovelCreationScreen() {
               <ThemedText type="code" themeColor="textMuted">自动保存</ThemedText>
             </View> : null}
 
-            <View style={styles.hero}>
-              {Platform.OS === 'web' ? <ThemedText type="code" themeColor="accent">NEW STORY</ThemedText> : null}
+            {Platform.OS === 'web' && <View style={styles.hero}>
+              <ThemedText type="code" themeColor="accent">NEW STORY</ThemedText>
               <ThemedText style={styles.title}>
-                {activeBlueprint ? '故事，从这里开始' : '找一点灵感'}
+                {activeBlueprint ? '创建作品' : '主线大纲'}
               </ThemedText>
-              <ThemedText themeColor="textSecondary" style={styles.subtitle}>
-                {activeBlueprint
-                  ? '先定下世界，随时可以继续完善。'
-                  : '写下一句话或几个意象，让 AI 帮你寻找故事方向。'}
-              </ThemedText>
-            </View>
+            </View>}
 
             {session.error ? (
               <ThemedView type="surface" style={[styles.errorCard, { borderColor: theme.error }]}> 
@@ -203,11 +194,11 @@ export default function NewNovelCreationScreen() {
             {isSeed ? (
               <ThemedView type="surface" style={[styles.seedCard, { borderColor: theme.border }]}> 
                 <NovelFormField
-                  label="你现在有的东西"
+                  label="你的想法"
                   multiline
                   minHeight={180}
                   value={session.seed}
-                  placeholder="例如：潮湿海港、一个每天都会被全城忘记的人、成年人的克制感……\n\n也可以完全留空。"
+                  placeholder="写下已有的故事方向、人物或阶段安排；留空也可以。"
                   onChangeText={(seed) => { void send({ type: 'edit-seed', seed }); }}
                 />
                 <Pressable
@@ -216,63 +207,64 @@ export default function NewNovelCreationScreen() {
                   onPress={() => { void generateIdeas(); }}
                   style={({ pressed }) => [styles.primaryButton, { backgroundColor: theme.accent }, (pressed || busyAction) && styles.dimmed]}>
                   <ThemedText type="smallBold" style={{ color: theme.onPrimary }}>
-                    {busyAction === 'ideas' ? '正在生成三个方向…' : '生成 3 个故事方案'}
+                    {busyAction === 'ideas' ? '正在整理大纲…' : '生成主线大纲'}
                   </ThemedText>
                 </Pressable>
+                {busyAction === 'ideas' ? (
+                  <Pressable accessibilityRole="button" onPress={() => ideasAbortRef.current?.abort()} style={styles.textButton}>
+                    <ThemedText type="smallBold" themeColor="error">停止生成</ThemedText>
+                  </Pressable>
+                ) : null}
                 <TaskModelSelector task="creation" disabled={busyAction !== null} />
                 <Pressable accessibilityRole="button" disabled={busyAction !== null} onPress={() => { void send({ type: 'resume-blueprint' }); }} style={styles.textButton}>
-                  <ThemedText type="smallBold" themeColor="textMuted">返回世界创建</ThemedText>
+                  <ThemedText type="smallBold" themeColor="textMuted">返回创建</ThemedText>
                 </Pressable>
               </ThemedView>
             ) : null}
 
             {isIdeas ? (
               <View style={styles.ideaList}>
+                {isRawResponse ? <ThemedText type="small" themeColor="textSecondary">格式未识别，以下分段保留原文；继续后可完整编辑。</ThemedText> : null}
                 {session.proposals.map((idea, index) => (
                   <ThemedView key={idea.id} type="surface" style={[styles.ideaCard, { borderColor: theme.border }]}> 
                     <View style={styles.ideaHeading}>
-                      <ThemedText type="code" themeColor="accent">0{index + 1}</ThemedText>
-                      <ThemedText style={styles.ideaTitle}>{idea.title}</ThemedText>
+                      <ThemedText type="code" themeColor="accent">{isRawResponse ? `原文片段 0${index + 1}` : session.proposals.length === 1 ? '主线大纲' : `大纲 0${index + 1}`}</ThemedText>
                     </View>
-                    <ThemedText themeColor="textSecondary">{idea.premise}</ThemedText>
-                    <View style={styles.ideaFact}>
-                      <ThemedText type="code" themeColor="textMuted">欲望</ThemedText>
-                      <ThemedText type="small">{idea.protagonist.desire}</ThemedText>
-                    </View>
-                    <View style={styles.ideaFact}>
-                      <ThemedText type="code" themeColor="textMuted">开篇</ThemedText>
-                      <ThemedText type="small">{idea.opening}</ThemedText>
-                    </View>
-                    <View style={styles.ideaFact}>
-                      <ThemedText type="code" themeColor="textMuted">长篇引擎 · {idea.longForm.arcs.length} 个阶段</ThemedText>
-                      <ThemedText type="small">{idea.longForm.engine}</ThemedText>
-                    </View>
-                    <Pressable accessibilityRole="button" onPress={() => { void send({ type: 'choose-idea', id: idea.id }); }} style={[styles.chooseButton, { borderColor: theme.accent }]}>
-                      <ThemedText type="smallBold" themeColor="accent">选择这个方向 →</ThemedText>
-                    </Pressable>
+                    <ThemedText selectable>{idea.premise}</ThemedText>
+                    {!isRawResponse ? <Pressable accessibilityRole="button" onPress={() => { void send({ type: 'choose-idea', id: idea.id }); }} style={[styles.chooseButton, { borderColor: theme.accent }]}>
+                      <ThemedText type="smallBold" themeColor="accent">使用这份大纲 →</ThemedText>
+                    </Pressable> : null}
                   </ThemedView>
                 ))}
+                {isRawResponse ? <Pressable accessibilityRole="button" onPress={() => { void send({ type: 'choose-idea', id: session.proposals[0].id }); }} style={[styles.chooseButton, { borderColor: theme.accent }]}>
+                  <ThemedText type="smallBold" themeColor="accent">使用原文并编辑 →</ThemedText>
+                </Pressable> : null}
                 <View style={styles.rowActions}>
                   <Pressable accessibilityRole="button" disabled={busyAction !== null} onPress={() => { void send({ type: 'back-to-seed' }); }} style={styles.textButton}>
                     <ThemedText type="smallBold" themeColor="textMuted">修改想法</ThemedText>
                   </Pressable>
                   <Pressable accessibilityRole="button" disabled={busyAction !== null} onPress={() => { void generateIdeas(); }} style={styles.textButton}>
-                    <ThemedText type="smallBold" themeColor="accent">换一批</ThemedText>
+                    <ThemedText type="smallBold" themeColor="accent">{busyAction === 'ideas' ? '正在重新生成…' : '重新生成'}</ThemedText>
                   </Pressable>
                 </View>
+                {busyAction === 'ideas' ? (
+                  <Pressable accessibilityRole="button" onPress={() => ideasAbortRef.current?.abort()} style={styles.textButton}>
+                    <ThemedText type="smallBold" themeColor="error">停止生成</ThemedText>
+                  </Pressable>
+                ) : null}
                 <Pressable accessibilityRole="button" disabled={busyAction !== null} onPress={() => { void send({ type: 'resume-blueprint' }); }} style={styles.textButton}>
-                  <ThemedText type="smallBold" themeColor="textMuted">返回世界创建</ThemedText>
+                  <ThemedText type="smallBold" themeColor="textMuted">返回创建</ThemedText>
                 </Pressable>
               </View>
             ) : null}
 
             {activeBlueprint ? (
               <>
-                {Platform.OS !== 'web' ? <TaskModelSelector task="creation" disabled={busyAction !== null} /> : null}
+                <TaskModelSelector task="creation" disabled={busyAction !== null} />
                 <BlueprintField blueprint={activeBlueprint} editable={busyAction === null} onEdit={(event) => { void send(event); }} />
                 <View style={[styles.finalActions, Platform.OS !== 'web' && { flexDirection: 'column', flexWrap: 'nowrap', alignItems: 'stretch', width: '100%' }]}>
                   <Pressable accessibilityRole="button" disabled={busyAction !== null} onPress={() => { void send({ type: 'back-to-seed' }); }} style={styles.textButton}>
-                    <ThemedText type="smallBold" themeColor="textMuted">让 AI 帮我构思</ThemedText>
+                    <ThemedText type="smallBold" themeColor="textMuted">让 AI 帮我整理大纲</ThemedText>
                   </Pressable>
                   <Pressable
                     accessibilityRole="button"
@@ -284,9 +276,6 @@ export default function NewNovelCreationScreen() {
                     </ThemedText>
                   </Pressable>
                 </View>
-                <Pressable accessibilityRole="button" disabled={busyAction !== null} onPress={() => { void openPlanning(); }} style={styles.planningLink}>
-                  <ThemedText type="small" themeColor="textSecondary">还想聊聊想法？进入灵感对话 →</ThemedText>
-                </Pressable>
               </>
             ) : null}
           </ScrollView>
@@ -305,7 +294,6 @@ const styles = StyleSheet.create({
   topBar: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
   hero: { gap: Spacing.two },
   title: { fontSize: 28, lineHeight: 36, fontWeight: '700', letterSpacing: -0.5 },
-  subtitle: { lineHeight: 24, maxWidth: 540 },
   errorCard: { borderWidth: 1, borderRadius: 14, padding: Spacing.three },
   seedCard: { borderWidth: 1, borderRadius: 12, padding: Spacing.three, gap: Spacing.three },
   primaryButton: { minHeight: 48, borderRadius: 12, paddingHorizontal: Spacing.four, alignItems: 'center', justifyContent: 'center' },
@@ -314,11 +302,8 @@ const styles = StyleSheet.create({
   ideaList: { gap: Spacing.three },
   ideaCard: { borderWidth: 1, borderRadius: 12, padding: Spacing.three, gap: Spacing.three },
   ideaHeading: { flexDirection: 'row', alignItems: 'baseline', gap: Spacing.two },
-  ideaTitle: { flex: 1, fontSize: 20, lineHeight: 28, fontWeight: '700' },
-  ideaFact: { gap: 4 },
   chooseButton: { minHeight: 48, borderWidth: 1, borderRadius: 12, alignItems: 'center', justifyContent: 'center' },
   rowActions: { flexDirection: 'row', justifyContent: 'space-between' },
-  planningLink: { alignItems: 'center', padding: Spacing.two },
   sectionCard: { borderRadius: 12, padding: Spacing.three, gap: Spacing.three },
   finalActions: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: Spacing.two },
 });

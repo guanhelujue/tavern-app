@@ -65,11 +65,7 @@ export function buildModelsEndpoint(baseUrl: string) {
     return '';
   }
 
-  if (
-    normalized.endsWith('/v1') ||
-    normalized.endsWith('/openai') ||
-    /\/v\d+[a-z]*\/openai$/i.test(normalized)
-  ) {
+  if (normalized.endsWith('/openai') || /\/v\d+[a-z]*$/i.test(normalized)) {
     return `${normalized}/models`;
   }
 

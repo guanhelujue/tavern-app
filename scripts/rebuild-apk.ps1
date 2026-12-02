@@ -10,7 +10,6 @@ $ErrorActionPreference = 'Stop'
 
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $androidRoot = Join-Path $projectRoot 'android'
-$featureFile = Join-Path $projectRoot 'src/config/build-features.ts'
 $gradlePath = Join-Path $androidRoot 'gradlew.bat'
 $apkSource = Join-Path $androidRoot 'app/build/outputs/apk/release/guanhelujue-release.apk'
 $outputDirectory = Join-Path $projectRoot ("dist/{0}" -f $Variant)
@@ -50,12 +49,10 @@ Assert-Command 'npm'
 Assert-Command 'java'
 Assert-Path $androidRoot 'Android project'
 Assert-Path $gradlePath 'Gradle wrapper'
-Assert-Path $featureFile 'Build feature file'
 
 New-Item -ItemType Directory -Force -Path $logDirectory | Out-Null
 $transcriptStarted = $false
-$originalFeatureContent = [System.IO.File]::ReadAllText($featureFile)
-$featureChanged = $false
+$previousVariant = $env:EXPO_PUBLIC_APK_VARIANT
 
 try {
   Start-Transcript -LiteralPath $logPath -Force | Out-Null
@@ -69,26 +66,7 @@ try {
     Invoke-NativeStep 'Install locked dependencies' 'npm' @('ci')
   }
 
-  $expectedFeature = if ($Variant -eq 'standard') { 'false' } else { 'true' }
-  $featurePattern = 'export const ENABLE_QUICK_TRAVEL = (true|false);'
-  if ($originalFeatureContent -notmatch $featurePattern) {
-    throw 'ENABLE_QUICK_TRAVEL declaration was not found; refusing to build an uncertain APK.'
-  }
-  $currentFeature = $Matches[1]
-  if ($currentFeature -ne $expectedFeature) {
-    $featureRegex = [regex]::new(
-      $featurePattern,
-      [System.Text.RegularExpressions.RegexOptions]::Multiline
-    )
-    $nextFeatureContent = $featureRegex.Replace(
-      $originalFeatureContent,
-      "export const ENABLE_QUICK_TRAVEL = $expectedFeature;",
-      1
-    )
-    [System.IO.File]::WriteAllText($featureFile, $nextFeatureContent, [System.Text.UTF8Encoding]::new($false))
-    $featureChanged = $true
-    Write-Host "Temporary build feature mode: ENABLE_QUICK_TRAVEL=$expectedFeature" -ForegroundColor Yellow
-  }
+  $env:EXPO_PUBLIC_APK_VARIANT = $Variant
 
   Push-Location $androidRoot
   try {
@@ -107,7 +85,8 @@ try {
       Remove-Item -LiteralPath $apkSource -Force
     }
 
-    Invoke-NativeStep 'Assemble Android release APK' $gradlePath @('app:assembleRelease')
+    # The JS bundle embeds EXPO_PUBLIC_APK_VARIANT; Gradle does not track that environment variable.
+    Invoke-NativeStep 'Assemble Android release APK' $gradlePath @(':app:createBundleReleaseJsAndAssets', '--rerun', ':app:assembleRelease')
   }
   finally {
     Pop-Location
@@ -123,10 +102,7 @@ try {
   Write-Host "Build log: $logPath" -ForegroundColor DarkGray
 }
 finally {
-  if ($featureChanged) {
-    [System.IO.File]::WriteAllText($featureFile, $originalFeatureContent, [System.Text.UTF8Encoding]::new($false))
-    Write-Host 'Source restored to its original build feature mode.' -ForegroundColor Cyan
-  }
+  $env:EXPO_PUBLIC_APK_VARIANT = $previousVariant
   if ($transcriptStarted) {
     Stop-Transcript | Out-Null
   }

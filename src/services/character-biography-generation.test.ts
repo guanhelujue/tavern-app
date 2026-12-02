@@ -83,6 +83,14 @@ describe('character biography generation', () => {
     expect(CHARACTER_BIOGRAPHY_SYSTEM_PROMPT).not.toContain('四则');
   });
 
+  it('passes the cancellation signal through to the completion request', async () => {
+    const controller = new AbortController();
+
+    await generateCharacterBiography({ ...input, signal: controller.signal });
+
+    expect(mockedCompletion).toHaveBeenCalledWith(expect.objectContaining({ signal: controller.signal }));
+  });
+
   it.each([
     ['unescaped quotes', '{"title":"雨夜","content":"他说"回去吧"。"}'],
     ['plain text', '雨夜\n\n他站在屋檐下。'],
@@ -243,12 +251,10 @@ describe('character biography generation', () => {
     await generateCharacterBiography({
       apiSettings, character, dossier, request: '写一个日常片段。', nsfwEnabled: true,
       writingExtensions: {
-        jailbreakEnabled: false, jailbreakPrompt: 'DISABLED_EXTENSION_MARKER',
         modEnabled: true, modPrompt: 'ACTIVE_MOD_MARKER',
       },
     });
     const prompt = mockedCompletion.mock.calls[0]?.[0].messages.map((message) => message.content).join('\n') ?? '';
-    expect(prompt).not.toContain('DISABLED_EXTENSION_MARKER');
     expect(prompt).toContain('ACTIVE_MOD_MARKER');
     expect(prompt).toContain('privateDossier');
   });

@@ -21,7 +21,8 @@ import type {
 } from '@/types/tavern';
 import { stripNovelChapterExpansion } from '@/utils/novel-chapter-expansion';
 import { stripAssistantContentForExport } from '@/utils/status-bar-html';
-import { CHAT_IMPORT_LIMITS, parseChatSessionExportBundle } from '@/utils/chat-session-schema';
+import { CHAT_IMPORT_LIMITS, chatSessionBackupMaxBytes, parseChatSessionExportBundle } from '@/utils/chat-session-schema';
+import { persistGeneratedImage, readNovelImageAsInlineData, toStoredNovelImageRef } from '@/utils/novel-images';
 
 export type ChatSessionExportBundle = {
   /** v4 adds biographies; v5 is a lossless full backup. */
@@ -331,7 +332,7 @@ export async function exportChatSessionBundle(
   directoryUri?: string,
 ): Promise<ExportTranscriptResult> {
   const fileName = `${sanitizeFileName(bundle.title || bundle.sessionId)}-session-${Date.now()}.json`;
-  const content = serializeChatSessionBundleForExport(bundle);
+  const content = serializeChatSessionBundleForExport(await prepareNovelMapsForExport(bundle));
   const mimeType = 'application/json';
   const dir = directoryUri?.trim() ?? '';
 
@@ -354,7 +355,36 @@ export async function exportChatSessionBundle(
   return { fileName, mode: 'share', uri: fileUri };
 }
 
+/** Convert app-private map files into portable data URIs for device-to-device backups. */
+export async function prepareNovelMapsForExport(bundle: ChatSessionExportBundle): Promise<ChatSessionExportBundle> {
+  if (!bundle.novel?.loreMaps?.length) return bundle;
+  const retained = [] as NonNullable<NonNullable<ChatSessionExportBundle['novel']>['loreMaps']>;
+  let changed = false;
+  for (const map of bundle.novel.loreMaps) {
+    if (/^(?:data:image\/|https?:\/\/|atlas-parent:|asset:\/\/)/i.test(map.uri)) {
+      retained.push(map);
+      continue;
+    }
+    const storedRef = toStoredNovelImageRef(map.uri);
+    if (!/^novel-images\/[^\\/%:?*"<>\x00-\x1f]+\.(?:png|jpe?g|webp|svgz?|gif|avif|bmp|heic|heif)$/iu.test(storedRef) && !map.uri.startsWith('blob:')) {
+      throw new Error(`地图「${map.id}」没有可移植的图片路径，请重新导入该底图。`);
+    }
+    try {
+      const inline = await readNovelImageAsInlineData(storedRef);
+      retained.push({ ...map, uri: inline.dataUri });
+      changed = true;
+    } catch (cause) {
+      const detail = cause instanceof Error ? ` ${cause.message}` : '';
+      throw new Error(`地图「${map.id}」的本地图片已丢失，无法导出完整备份。请重新生成或删除该地图后再试。${detail}`, { cause });
+    }
+  }
+  return changed ? { ...bundle, novel: { ...bundle.novel, loreMaps: retained } } : bundle;
+}
+
 function utf8ByteLength(value: string) {
+  if (typeof TextEncoder !== 'undefined') {
+    return new TextEncoder().encode(value).byteLength;
+  }
   let bytes = 0;
   for (const character of value) {
     const point = character.codePointAt(0)!;
@@ -367,9 +397,9 @@ function utf8ByteLength(value: string) {
 export function serializeChatSessionBundleForExport(bundle: ChatSessionExportBundle) {
   const validated = parseChatSessionExportBundle(bundle);
   const content = `${JSON.stringify(validated, null, 2)}\n`;
-  JSON.parse(content) as unknown;
-  if (utf8ByteLength(content) > CHAT_IMPORT_LIMITS.maxBytes) {
-    throw new Error('导出文件超过大小限制，无法生成可导入备份。');
+  const maxBytes = chatSessionBackupMaxBytes(validated);
+  if (utf8ByteLength(content) > maxBytes) {
+    throw new Error(`导出文件超过大小限制（${maxBytes / 1024 ** 2} MiB），无法生成可导入备份。`);
   }
   return content;
 }
@@ -387,6 +417,11 @@ export async function importChatSessionBundle(): Promise<ChatSessionExportBundle
 
   const asset = result.assets[0];
   const uri = asset.uri;
+  const maximumReadableBytes = CHAT_IMPORT_LIMITS.maxHighResolutionNovelBytes;
+  const sizeError = `导入文件超过大小限制（${maximumReadableBytes / 1024 ** 2} MiB）。`;
+  if ((asset.size ?? 0) > maximumReadableBytes || (asset.file?.size ?? 0) > maximumReadableBytes) {
+    throw new Error(sizeError);
+  }
   // On web, expo-document-picker returns the selected File directly while
   // expo-file-system/legacy does not provide readAsStringAsync. Native
   // platforms continue to read the copied cache URI.
@@ -397,14 +432,29 @@ export async function importChatSessionBundle(): Promise<ChatSessionExportBundle
         : await (await fetch(uri)).text()
       : await readAsStringAsync(uri, { encoding: EncodingType.UTF8 });
   const byteLength = utf8ByteLength(raw);
-  if (byteLength > CHAT_IMPORT_LIMITS.maxBytes) {
-    throw new Error('导入文件超过大小限制。');
-  }
+  if (byteLength > maximumReadableBytes) throw new Error(sizeError);
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw) as unknown;
   } catch {
     throw new Error('导入文件不是有效的 JSON。');
   }
-  return parseChatSessionExportBundle(parsed);
+  const validated = parseChatSessionExportBundle(parsed);
+  const maxBytes = chatSessionBackupMaxBytes(validated);
+  if (byteLength > maxBytes) {
+    throw new Error(`导入文件超过大小限制（${maxBytes / 1024 ** 2} MiB）。`);
+  }
+  if (Platform.OS !== 'web' && validated.novel?.loreMaps?.length) {
+    const loreMaps = await Promise.all(validated.novel.loreMaps.map(async (map) => {
+      if (!map.uri.startsWith('data:')) return map;
+      try {
+        const uri = await persistGeneratedImage({ uri: map.uri }, 'map');
+        return { ...map, uri };
+      } catch (cause) {
+        throw new Error(`地图「${map.id}」的内联图片无法落盘，导入已中止。`, { cause });
+      }
+    }));
+    validated.novel = { ...validated.novel, loreMaps };
+  }
+  return validated;
 }

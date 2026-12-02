@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { removeProviderApiKey, saveImageProviderApiKey, saveProviderApiKey } from './provider-secrets';
+import { loadProviderSecrets, removeProviderApiKey, saveImageProviderApiKey, saveProviderApiKey } from './provider-secrets';
 
 const storage = vi.hoisted(() => ({
   isAvailableAsync: vi.fn(),
@@ -74,5 +74,18 @@ describe('provider secret write ordering', () => {
     expect(storage.setItemAsync).toHaveBeenCalledWith(expect.any(String), 'image-key');
     firstWrite.resolve();
     await textWrite;
+  });
+
+  it('isolates single SecureStore decryption failures during loadProviderSecrets', async () => {
+    storage.getItemAsync.mockImplementation(async (key: string) => {
+      if (key.includes('broken')) throw new Error('keystore decrypt failed');
+      return 'valid-key';
+    });
+    const snapshot = await loadProviderSecrets({
+      broken: { id: 'broken' },
+      healthy: { id: 'healthy' },
+    });
+    expect(snapshot.providerKeys).toEqual({ healthy: 'valid-key' });
+    expect(snapshot.warning).toContain('部分厂商');
   });
 });

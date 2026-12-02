@@ -98,7 +98,12 @@ export type OptionsModalProps = {
   searchable?: boolean;
 };
 
-export function OptionsModal({
+export function OptionsModal(props: OptionsModalProps) {
+  if (!props.visible) return null;
+  return <OptionsModalContent {...props} />;
+}
+
+function OptionsModalContent({
   visible,
   title,
   options,

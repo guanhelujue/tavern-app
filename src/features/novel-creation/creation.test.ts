@@ -80,7 +80,7 @@ describe('NovelCreation interface', () => {
     });
     let session = await creation.open();
     session = await creation.transition(session, { type: 'start-blank' });
-    await expect(creation.commit(session)).rejects.toThrow('世界名称');
+    await expect(creation.commit(session)).rejects.toThrow('作品名称');
   });
 
   it('creates from only a world name and content without generating ideas', async () => {
@@ -120,6 +120,16 @@ describe('NovelCreation interface', () => {
     expect((await creation.open()).blueprint).toEqual(proposal);
   });
 
+  it('keeps the author’s title and world when adopting a generated mainline', async () => {
+    const initial = { ...createEmptyBlueprint(), title: '雾港校时局', setting: '渡轮按潮窗开行' };
+    const drafts = memoryDrafts({ ...createEmptyCreationSession(), step: 'blueprint', blueprint: initial });
+    const creation = createNovelCreation({ drafts: drafts.port, generateBlueprints: async () => [proposal], commitNovel: () => 'unused' });
+    let session = await creation.transition(await creation.open(), { type: 'back-to-seed' });
+    session = await creation.transition(session, { type: 'generate-ideas' });
+    session = await creation.transition(session, { type: 'choose-idea', id: proposal.id });
+    expect(session.blueprint).toMatchObject({ title: initial.title, setting: initial.setting, premise: proposal.premise });
+  });
+
   it('restores a seed-only draft into world content without inventing planning fields', async () => {
     const drafts = memoryDrafts({ ...createEmptyCreationSession(), seed: '记忆随潮汐退去的海港' });
     const creation = createNovelCreation({ drafts: drafts.port, generateBlueprints: async () => [], commitNovel: () => 'unused' });
@@ -156,7 +166,7 @@ describe('NovelCreation interface', () => {
     expect(normalized?.blueprint?.longForm).toEqual({ engine: '', arcs: [], openThreads: [] });
   });
 
-  it('returns stale pre-long-form idea cards to the seed step', () => {
+  it('keeps old mainline proposals even without long-form planning', () => {
     const legacyProposal = { ...proposal } as Record<string, unknown>;
     delete legacyProposal.longForm;
     const normalized = normalizeCreationSession({
@@ -167,8 +177,24 @@ describe('NovelCreation interface', () => {
       proposals: [legacyProposal],
       updatedAt: '2026-09-19T00:00:00.000Z',
     });
-    expect(normalized?.step).toBe('seed');
-    expect(normalized?.proposals).toEqual([]);
-    expect(normalized?.error).toContain('重新生成');
+    expect(normalized?.step).toBe('ideas');
+    expect(normalized?.proposals[0]?.premise).toBe(proposal.premise);
+    expect(normalized?.error).toBeUndefined();
   });
+  it('keeps all raw outline blocks together when continuing to edit and create', async () => {
+    const raw = ['{"mainlines":["第一卷相识相交。', '\n\n第二卷调查魔渊裂隙与千年前的爱恨。', '\n\n第三卷走向悲凉的决战。']
+      .map((premise) => ({ ...createEmptyBlueprint(), premise, unparsed: true }));
+    const drafts = memoryDrafts();
+    const commitNovel = vi.fn(() => 'mainline-only');
+    const creation = createNovelCreation({ drafts: drafts.port, generateBlueprints: async () => raw, commitNovel });
+    let session = await creation.transition(await creation.open(), { type: 'generate-ideas' });
+    const restored = normalizeCreationSession(JSON.parse(JSON.stringify(drafts.current())));
+    expect(restored?.proposals).toEqual(raw);
+    session = await creation.transition(session, { type: 'choose-idea', id: raw[0].id });
+    expect(session.blueprint?.premise).toBe(raw.map((item) => item.premise).join(''));
+    session = await creation.transition(session, { type: 'edit-blueprint', patch: { title: '归途', premise: '主角寻找失散的亲人。', unparsed: false } });
+    await expect(creation.commit(session)).resolves.toBe('mainline-only');
+    expect(commitNovel).toHaveBeenCalledWith(expect.objectContaining({ title: '归途', premise: '主角寻找失散的亲人。', setting: '' }));
+  });
+
 });

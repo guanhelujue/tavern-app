@@ -1,29 +1,9 @@
+import { runDatabaseWrite } from '@/db/transaction';
 import type { SQLiteDatabase } from 'expo-sqlite';
 
 import type { StoryEventRow } from '@/db/types';
 
 export type AppendStoryEventInput = Omit<StoryEventRow, 'sequence'>;
-
-async function inTransaction<T>(db: SQLiteDatabase, task: (transaction: SQLiteDatabase) => Promise<T>) {
-  const exclusive = db as SQLiteDatabase & {
-    withExclusiveTransactionAsync?: (callback: (transaction: SQLiteDatabase) => Promise<void>) => Promise<void>;
-  };
-  if (typeof exclusive.withExclusiveTransactionAsync === 'function') {
-    let result!: T;
-    await exclusive.withExclusiveTransactionAsync(async (transaction) => {
-      result = await task(transaction);
-    });
-    return result;
-  }
-  if (typeof db.withTransactionAsync === 'function') {
-    let result!: T;
-    await db.withTransactionAsync(async () => {
-      result = await task(db);
-    });
-    return result;
-  }
-  return task(db);
-}
 
 /**
  * Append using an already-owned transaction. Callers composing a larger atomic
@@ -69,7 +49,7 @@ export async function appendStoryEventInTransaction(
 
 /** Append an event once; the sequence is allocated by SQLite inside a transaction. */
 export async function appendStoryEvent(db: SQLiteDatabase, row: AppendStoryEventInput) {
-  return inTransaction(db, (transaction) => appendStoryEventInTransaction(transaction, row));
+  return runDatabaseWrite(db, (transaction) => appendStoryEventInTransaction(transaction, row));
 }
 
 const EVENT_COLUMNS =

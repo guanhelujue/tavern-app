@@ -21,6 +21,7 @@ type DiagnosticInput = {
   character: NovelCastCharacter;
   dossier: CharacterDossierV2;
   otherCharacters?: NovelCastCharacter[];
+  /** Story/reference year supplied by the work, never the device clock. */
   referenceYear?: number;
 };
 
@@ -49,12 +50,15 @@ export function diagnoseCharacterDossier({
   character,
   dossier,
   otherCharacters = [],
-  referenceYear = new Date().getFullYear(),
+  referenceYear,
 }: DiagnosticInput): CharacterDossierDiagnostic[] {
   const results: CharacterDossierDiagnostic[] = [];
   const age = firstNumber(character.age);
   const birthYear = firstNumber(dossier.public.birthDate);
-  if (age !== null && birthYear !== null && birthYear >= 1000) {
+  // A birth year has no deterministic relationship to an age without a
+  // story/reference year. Do not compare against the device's current year:
+  // that produced false warnings for otherwise valid historical/fantasy cards.
+  if (referenceYear !== undefined && Number.isFinite(referenceYear) && age !== null && birthYear !== null && birthYear >= 1000) {
     const possibleAges = new Set([referenceYear - birthYear, referenceYear - birthYear - 1]);
     if (!possibleAges.has(Math.round(age))) {
       results.push({

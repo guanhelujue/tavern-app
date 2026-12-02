@@ -3,6 +3,7 @@ import type { SQLiteDatabase } from 'expo-sqlite';
 import { replaceCharacterBiographies } from '@/db/repositories/character-biographies';
 import { upsertChapter } from '@/db/repositories/chapters';
 import { replaceNovelStateDocuments } from '@/db/repositories/novel-state-documents';
+import { replaceNovelLore } from '@/db/repositories/novel-lore';
 import { upsertNovel } from '@/db/repositories/novels';
 import {
   replaceSessionMessages,
@@ -18,7 +19,7 @@ import type {
   NovelConversation,
   NovelSlotBook,
 } from '@/types/tavern';
-import { stripNovelBodyForPersistence } from '@/store/tavern-store-persistence';
+import { stripNovelBodyForPersistence } from '@/domain/persistence/novel-persistence';
 
 type WorldImport = {
   messages: Message[];
@@ -46,7 +47,7 @@ function novelRow(novel: Novel): NovelRow {
     writingStyle: novel.writingStyle,
     createdAt: novel.createdAt,
     updatedAt: novel.updatedAt,
-    jsonExtra: serializeNovelMetadata(novel as unknown as Record<string, unknown>),
+    jsonExtra: serializeNovelMetadata(novel as unknown as Record<string, unknown>, { includeLore: false }),
     storyAnalysisJson: novel.novelStoryAnalysis ? JSON.stringify(novel.novelStoryAnalysis) : '',
     canonRevision: novel.canonRevision ?? 0,
   };
@@ -75,6 +76,7 @@ export async function importNovelSnapshot(
     JSON.stringify(journalNovel),
   );
   await replaceNovelStateDocuments(db, novel);
+  await replaceNovelLore(db, novel);
   for (const chapter of novel.chapters ?? []) {
     const row: ChapterRow = {
       id: chapter.id,

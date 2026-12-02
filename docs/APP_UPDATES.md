@@ -9,4 +9,4 @@
 3. 上传与构建变体对应的附件：`guanhelujue-full.apk` 或 `guanhelujue-standard.apk`。
 4. APK 必须继续使用相同的 applicationId、签名密钥和兼容的安装渠道；更新服务只会选择当前变体的精确附件。
 
-下载按钮会打开 GitHub/APK 下载地址。Android 系统仍会要求用户确认安装，应用不会申请额外安装权限或静默替换自身。
+Android 端内置更新器（`expo-app-updater`）支持应用内下载安装包并校验 APK 签名一致性，随后调用系统安装程序完成升级（需要 `REQUEST_INSTALL_PACKAGES` 权限，仍由用户在系统弹窗确认，不会静默替换自身）。

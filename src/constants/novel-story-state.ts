@@ -66,11 +66,6 @@ export const FORECAST_MIN_ROUTES = 3;
 export const FORECAST_MAX_ROUTES = 5;
 export const FORECAST_DEFAULT_HORIZON = 5;
 
-/** 分析任务单章最大正文字符数（超出则截断进分析上下文）。 */
-export const ANALYSIS_CHAPTER_MAX_CHARS = 8000;
-/** 分析单轮最多同时处理的章节数。 */
-export const ANALYSIS_BATCH_CHAPTERS = 3;
-
 /** 伏笔逾期提醒阈值（超过 N 章未推进则提示）。 */
 export const HOOK_OVERDUE_AFTER_CHAPTERS = 8;
 

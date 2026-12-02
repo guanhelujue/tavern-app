@@ -17,7 +17,8 @@ describe('compileStoryFoundation', () => {
     };
 
     const prompt = compileStoryFoundation(blueprint);
-    expect(prompt).toContain('【作品定位】');
+    expect(prompt).toContain('【故事主线】');
+    expect(prompt).not.toContain('【作品定位】');
     expect(prompt).toContain('- 不要万能系统');
     expect(prompt).toContain('【长篇故事引擎】');
     expect(prompt).toContain('2. 争夺档案权');

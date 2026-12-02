@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { canAutoStartLocalComfy, ensureLocalComfyReady } from './local-comfy-launcher';
+import { canAutoStartLocalComfy, ensureLocalComfyReady, isComfyReady } from './local-comfy-launcher';
 
 const baseUrl = 'http://127.0.0.1:8188';
 const pageUrl = 'http://localhost:8081/explore';
@@ -8,6 +8,16 @@ const ready = () => json({ system: { comfyui_version: 'test' } });
 afterEach(() => vi.unstubAllGlobals());
 
 describe('local ComfyUI startup', () => {
+  it('tests a LAN connection using only its status endpoint', async () => {
+    const lan = 'http://192.168.1.20:8188';
+    const fetchImpl = vi.fn<typeof fetch>(async () => ready());
+    await expect(isComfyReady(lan, {}, undefined, fetchImpl)).resolves.toBe(true);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(fetchImpl).toHaveBeenCalledWith(`${lan}/system_stats`, expect.objectContaining({ headers: {} }));
+    fetchImpl.mockResolvedValueOnce(json({}));
+    await expect(isComfyReady(lan, {}, undefined, fetchImpl)).rejects.toThrow('不是 ComfyUI');
+  });
+
   it.each([
     ['http://192.168.1.2:8188', pageUrl],
     ['http://127.0.0.1:8189', pageUrl],

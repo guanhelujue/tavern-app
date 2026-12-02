@@ -1,4 +1,5 @@
 import { getAppDatabase } from '@/db/database';
+import { runDatabaseWrite } from '@/db/transaction';
 import { listMessagesByStatus } from '@/db/repositories/messages';
 import { appendStoryEventInTransaction } from '@/db/repositories/story-events';
 import { projectStoryEventInTransaction } from '@/services/novel-story-projection';
@@ -36,7 +37,6 @@ async function resolveNovelRequest(item: NovelRecoveryItem, status: 'complete' |
     sourceMessageId: item.id,
     createdAt: updatedAt,
   };
-  const exclusive = db as typeof db & { withExclusiveTransactionAsync?: (callback: (tx: typeof db) => Promise<void>) => Promise<void> };
   let changed = false;
   const work = async (tx: typeof db) => {
     const result = await tx.runAsync(
@@ -48,9 +48,7 @@ async function resolveNovelRequest(item: NovelRecoveryItem, status: 'complete' |
     const sequence = await appendStoryEventInTransaction(tx, event);
     await projectStoryEventInTransaction(tx, { ...event, sequence });
   };
-  if (typeof exclusive.withExclusiveTransactionAsync === 'function') await exclusive.withExclusiveTransactionAsync(work);
-  else if (typeof db.withTransactionAsync === 'function') await db.withTransactionAsync(() => work(db));
-  else await work(db);
+  await runDatabaseWrite(db, work);
   return changed ? { changed: true, updatedAt } : { changed: false, updatedAt: item.updatedAt };
 }
 

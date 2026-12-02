@@ -17,17 +17,23 @@ function mimeFromDataUri(value: string) {
   return match?.[1]?.trim() || undefined;
 }
 
+function looksLikeBase64(value: string) {
+  return value.length >= 8
+    && value.length % 4 !== 1
+    && /^[A-Za-z0-9+/]+={0,2}$/.test(value);
+}
+
 function imageSourceFromValue(value: unknown): GeneratedImageSource | undefined {
   const record = asRecord(value);
   if (!record) {
     const text = asString(value);
     if (!text) return undefined;
     if (/^data:image\//i.test(text)) return { uri: text, mimeType: mimeFromDataUri(text) };
-    if (/^https?:\/\//i.test(text) && /\.(?:png|jpe?g|webp|gif)(?:[?#]|$)/i.test(text)) {
+    if (/^https?:\/\/\S+$/i.test(text)) {
       return { uri: text };
     }
-    const markdown = text.match(/!\[[^\]]*\]\((https?:\/\/[^)]+)\)/i)?.[1];
-    return markdown ? { uri: markdown } : undefined;
+    const markdown = text.match(/!\[[^\]]*\]\(((?:https?:\/\/|data:image\/)[^\s)]+)\)/i)?.[1];
+    return markdown ? { uri: markdown, mimeType: mimeFromDataUri(markdown) } : undefined;
   }
 
   const mimeType =
@@ -38,7 +44,7 @@ function imageSourceFromValue(value: unknown): GeneratedImageSource | undefined 
     undefined;
 
   const dataUri = asString(record.url) || asString(record.uri);
-  if (dataUri) {
+  if (dataUri && (/^(?:data:image\/|https?:\/\/)/i.test(dataUri))) {
     return {
       uri: dataUri,
       mimeType: mimeType || mimeFromDataUri(dataUri),
@@ -46,8 +52,9 @@ function imageSourceFromValue(value: unknown): GeneratedImageSource | undefined 
   }
 
   const nestedImageUrl = asRecord(record.image_url) ?? asRecord(record.imageUrl);
-  const nestedUrl = asString(nestedImageUrl?.url);
-  if (nestedUrl) {
+  const nestedUrl = asString(nestedImageUrl?.url)
+    || asString(typeof record.image_url === 'string' ? record.image_url : record.imageUrl);
+  if (/^(?:https?:\/\/|data:image\/)/i.test(nestedUrl)) {
     return { uri: nestedUrl, mimeType: mimeType || mimeFromDataUri(nestedUrl) };
   }
 
@@ -62,7 +69,7 @@ function imageSourceFromValue(value: unknown): GeneratedImageSource | undefined 
     asString(record.b64Json) ||
     asString(record.base64) ||
     asString(record.data);
-  if (base64 && !/^https?:\/\//i.test(base64)) {
+  if (base64 && !/^https?:\/\//i.test(base64) && looksLikeBase64(base64)) {
     return { base64, mimeType: mimeType || 'image/png' };
   }
 
@@ -76,7 +83,7 @@ function imageSourceFromValue(value: unknown): GeneratedImageSource | undefined 
         mimeType: mimeType || mimeFromDataUri(responseImageResult),
       };
     }
-    return { base64: responseImageResult, mimeType: mimeType || 'image/png' };
+    if (looksLikeBase64(responseImageResult)) return { base64: responseImageResult, mimeType: mimeType || 'image/png' };
   }
 
   return undefined;
@@ -98,7 +105,7 @@ function findImageSource(value: unknown, depth = 0): GeneratedImageSource | unde
 
   const record = asRecord(value);
   if (!record) return undefined;
-  for (const key of ['choices', 'data', 'images', 'output', 'outputs', 'content', 'message', 'parts', 'candidates']) {
+  for (const key of ['choices', 'data', 'images', 'output', 'outputs', 'content', 'message', 'parts', 'candidates', 'text']) {
     if (!(key in record)) continue;
     const found = findImageSource(record[key], depth + 1);
     if (found) return found;

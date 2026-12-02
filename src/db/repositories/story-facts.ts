@@ -96,19 +96,18 @@ export async function markStoryFactsStaleByChapter(
   db: SQLiteDatabase,
   novelId: string,
   chapterId: string,
+  chapterIndex: number,
   updatedAt: string,
 ) {
   await db.runAsync(
-    'UPDATE story_facts SET stale = 1, updated_at = ? WHERE novel_id = ? AND source_event_id IN (' +
+    'UPDATE story_facts SET stale = 1, updated_at = ? WHERE novel_id = ? AND locked = 0 AND source_event_id IN (' +
       'SELECT e.id FROM story_events e ' +
       'LEFT JOIN chapters c ON c.id = e.chapter_id ' +
-      'WHERE e.novel_id = ? AND (e.chapter_id = ? OR c.chapter_index >= (' +
-      'SELECT chapter_index FROM chapters WHERE id = ? AND novel_id = ?)))',
+      'WHERE e.novel_id = ? AND (e.chapter_id = ? OR c.chapter_index >= ?))',
     updatedAt,
     novelId,
     novelId,
     chapterId,
-    chapterId,
-    novelId,
+    chapterIndex,
   );
 }

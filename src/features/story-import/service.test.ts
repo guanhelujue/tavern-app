@@ -21,8 +21,8 @@ describe('story import service', () => {
     await expect(requestStoryImport({ source: '文本', apiSettings: {} as never, signal: controller.signal, requestCompletion: async ({ signal }) => { received = signal; throw new DOMException('Aborted', 'AbortError'); } })).rejects.toMatchObject({ name: 'AbortError' });
     expect(received).toBe(controller.signal);
   });
-  it('rejects a valid-looking JSON response truncated by the provider', async () => {
-    await expect(requestStoryImport({ source: '文本', apiSettings: {} as never, requestCompletion: async () => ({ content: JSON.stringify(payload()), finishReason: 'length', promptTokens: 4, completionTokens: 6 }) })).rejects.toThrow('截断');
+  it.each(['length', 'max_output_tokens'])('rejects valid-looking JSON truncated with %s', async (finishReason) => {
+    await expect(requestStoryImport({ source: '文本', apiSettings: {} as never, requestCompletion: async () => ({ content: JSON.stringify(payload()), finishReason, promptTokens: 4, completionTokens: 6 }) })).rejects.toThrow('截断');
   });
   it('returns numeric usage when the provider reports usage', async () => {
     const result = await requestStoryImport({ source: '第一卷：高中。写作要求：第三人称。', apiSettings: {} as never, requestCompletion: async () => ({ content: JSON.stringify(payload()), promptTokens: 11, completionTokens: 7 }) });

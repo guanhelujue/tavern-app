@@ -31,7 +31,7 @@ export async function listRunnableAuditJobs(
   params.push(Math.max(1, Math.min(50, Math.round(limit))));
   return db.getAllAsync<AuditOutboxRow>(
     `SELECT ${COLUMNS} FROM audit_outbox ` +
-      "WHERE status IN ('pending', 'failed') AND available_at <= ?" + typeClause + ' ' +
+      "WHERE status IN ('pending', 'failed') AND attempts < 5 AND available_at <= ?" + typeClause + ' ' +
       'ORDER BY canon_revision ASC, created_at ASC LIMIT ?',
     ...params,
   );

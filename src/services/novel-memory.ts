@@ -18,7 +18,7 @@ import type { ApiSettings, Novel, OpenAIChatMessage } from '../types/tavern';
 const MEMORY_DIRECT_OUTPUT_HINT = '直接输出记忆正文，不要思考过程、不要标题。';
 
 const MEMORY_LENGTH_EMPTY_ERROR =
-  '短期记忆压缩失败：模型输出被截断或为空。请到系统设置 → 高级设置调高「记忆长度上限」后重试。';
+  '短期记忆压缩失败：模型输出被截断或为空。请到设置 → 高级设置调高「记忆长度上限」后重试。';
 
 export type NovelMemoryState = {
   longTermMemory: string;
@@ -29,6 +29,8 @@ export type NovelMemoryState = {
 export type NovelMemoryAndSummaryState = NovelMemoryState & {
   /** Hidden context used only by the Direct / Character agents. */
   agentSummary: string;
+  /** Latest scene survives short-term memory rollover. */
+  currentScene?: string;
 };
 
 
@@ -60,6 +62,10 @@ function isLengthOrEmptyMemoryError(error: unknown) {
     message.includes('没有返回内容') ||
     message.includes('被截断')
   );
+}
+
+function throwIfAborted(signal?: AbortSignal) {
+  if (signal?.aborted) throw Object.assign(new Error('记忆整理已取消。'), { name: 'AbortError' });
 }
 
 function extractJsonObject(value: string): unknown {
@@ -139,12 +145,14 @@ async function requestMemoryPlainCompletion({
   messages,
   retryOnLengthEmpty = false,
   retryTokenCap,
+  signal,
 }: {
   apiSettings: ApiSettings;
   maxTokens: number;
   messages: OpenAIChatMessage[];
   retryOnLengthEmpty?: boolean;
   retryTokenCap?: number;
+  signal?: AbortSignal;
 }) {
   try {
     return await requestPlainCompletion({
@@ -156,8 +164,10 @@ async function requestMemoryPlainCompletion({
       },
       messages,
       purpose: 'utility-memory',
+      signal,
     });
   } catch (error) {
+    throwIfAborted(signal);
     if (!retryOnLengthEmpty || !isLengthOrEmptyMemoryError(error)) {
       throw error;
     }
@@ -170,6 +180,7 @@ async function requestMemoryPlainCompletion({
     if (retryTokens <= maxTokens) {
       throw error;
     }
+    throwIfAborted(signal);
 
     return await requestPlainCompletion({
       apiSettings: {
@@ -180,6 +191,7 @@ async function requestMemoryPlainCompletion({
       },
       messages,
       purpose: 'utility-memory',
+      signal,
     });
   }
 }
@@ -190,11 +202,13 @@ export async function mergeShortTermIntoMidTermMemory({
   memoryMaxTokens = MID_TERM_COMPLETION_MAX_TOKENS,
   novel,
   shortTermMemories,
+  signal,
 }: {
   apiSettings: ApiSettings;
   memoryMaxTokens?: number;
   novel: Novel;
   shortTermMemories: string[];
+  signal?: AbortSignal;
 }) {
   const prompt = withDirectOutputHint(
     resolveMidTermMemoryPrompt(novel.midTermMemoryPrompt) || DEFAULT_MID_TERM_MEMORY_PROMPT,
@@ -216,6 +230,7 @@ export async function mergeShortTermIntoMidTermMemory({
         { role: 'system', content: prompt },
         { role: 'user', content: payload },
       ],
+      signal,
     });
   } catch (error) {
     const message =
@@ -232,12 +247,14 @@ export async function mergeMidTermIntoLongTermMemory({
   novel,
   longTermMemory,
   midTermMemories,
+  signal,
 }: {
   apiSettings: ApiSettings;
   memoryMaxTokens?: number;
   novel: Novel;
   longTermMemory: string;
   midTermMemories: string[];
+  signal?: AbortSignal;
 }) {
   const prompt = withDirectOutputHint(
     resolveLongTermMemoryPrompt(novel.longTermMemoryPrompt) || DEFAULT_LONG_TERM_MEMORY_PROMPT,
@@ -260,6 +277,7 @@ export async function mergeMidTermIntoLongTermMemory({
         { role: 'system', content: prompt },
         { role: 'user', content: payload },
       ],
+      signal,
     });
   } catch (error) {
     const message =
@@ -281,6 +299,7 @@ export async function mergeShortTermIntoLongTermMemory({
   longTermMemory,
   shortTermMemories,
   midTermMemories = [],
+  signal,
 }: {
   apiSettings: ApiSettings;
   memoryMaxTokens?: number;
@@ -288,6 +307,7 @@ export async function mergeShortTermIntoLongTermMemory({
   longTermMemory: string;
   shortTermMemories: string[];
   midTermMemories?: string[];
+  signal?: AbortSignal;
 }): Promise<NovelMemoryState> {
   let nextMid = [...midTermMemories];
   let nextLong = longTermMemory;
@@ -298,6 +318,7 @@ export async function mergeShortTermIntoLongTermMemory({
       memoryMaxTokens,
       novel,
       shortTermMemories,
+      signal,
     });
     if (midEntry.trim()) {
       nextMid.push(midEntry);
@@ -311,6 +332,7 @@ export async function mergeShortTermIntoLongTermMemory({
       novel,
       longTermMemory: nextLong,
       midTermMemories: nextMid,
+      signal,
     });
     nextLong = merged || nextLong;
     nextMid = [];
@@ -352,6 +374,7 @@ export async function refreshNovelMemoryAndSummaryAfterTurn({
   midTermMemories,
   shortTermMemories,
   agentSummary,
+  signal,
 }: {
   apiSettings: ApiSettings;
   memoryMaxTokens?: number;
@@ -362,6 +385,7 @@ export async function refreshNovelMemoryAndSummaryAfterTurn({
   midTermMemories: string[];
   shortTermMemories: string[];
   agentSummary: string;
+  signal?: AbortSignal;
 }): Promise<NovelMemoryAndSummaryState> {
   const prompt = [
     UNIFIED_MEMORY_SUMMARY_PROMPT,
@@ -397,11 +421,13 @@ export async function refreshNovelMemoryAndSummaryAfterTurn({
       retryOnLengthEmpty: true,
       retryTokenCap: MEMORY_COMPLETION_ABSOLUTE_MAX,
       messages,
+      signal,
     });
     parsed = normalizeMemoryAndSummary(extractJsonObject(raw));
     if (!parsed || !parsed.agentSummary) {
       // Some gateways report finish_reason=stop even when the JSON ends mid-string.
       // Try to fill the missing summary once; retain complete memory fields if this fails.
+      throwIfAborted(signal);
       const retryRaw = await requestMemoryPlainCompletion({
         apiSettings,
         maxTokens: Math.min(MEMORY_COMPLETION_ABSOLUTE_MAX, maxTokens * 2),
@@ -414,6 +440,7 @@ export async function refreshNovelMemoryAndSummaryAfterTurn({
           { role: 'assistant', content: raw },
           { role: 'user', content: '保留已经完整的记忆字段，只修复 JSON 并补全有原文依据的摘要。' },
         ],
+        signal,
       });
       const repaired = normalizeMemoryAndSummary(extractJsonObject(retryRaw));
       if (repaired) {
@@ -459,5 +486,6 @@ export async function refreshNovelMemoryAndSummaryAfterTurn({
     midTermMemories: nextMid,
     shortTermMemories: nextShort,
     agentSummary: parsed.agentSummary || agentSummary.trim(),
+    currentScene: parsed.shortTermMemory && parsed.shortTermMemory !== '—' ? parsed.shortTermMemory : undefined,
   };
 }

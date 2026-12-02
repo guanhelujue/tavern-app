@@ -1,6 +1,6 @@
 import { Tabs } from 'expo-router';
 import { SymbolView, type SymbolViewProps } from 'expo-symbols';
-import { Platform, StyleSheet, Text, View, type ColorValue } from 'react-native';
+import { StyleSheet, Text, View, type ColorValue } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { Fonts } from '@/constants/theme';
@@ -40,7 +40,7 @@ export default function TabsLayout() {
   const theme = useTheme();
   const desktop = useDesktopLayout();
   const insets = useSafeAreaInsets();
-  const dockBottom = Math.max(insets.bottom, Platform.OS === 'web' ? 12 : 8);
+  const dockBottom = Math.max(insets.bottom, 4);
 
   return (
     <Tabs
@@ -53,9 +53,9 @@ export default function TabsLayout() {
           borderColor: theme.outlineVariant,
           borderWidth: StyleSheet.hairlineWidth,
           borderTopWidth: StyleSheet.hairlineWidth,
-          height: 66 + dockBottom,
-          paddingTop: 7,
-          paddingBottom: dockBottom + 5,
+          height: 56 + dockBottom,
+          paddingTop: 4,
+          paddingBottom: dockBottom,
           elevation: 0,
         },
         tabBarItemStyle: {
@@ -74,27 +74,13 @@ export default function TabsLayout() {
       <Tabs.Screen
         name="novels"
         options={{
-          title: '小说',
+          title: '书架',
           tabBarIcon: ({ color, focused }) => (
             <TabIcon
               color={color}
               focused={focused}
               label="N"
               name={{ ios: 'book', android: 'menu_book', web: 'menu_book' }}
-            />
-          ),
-        }}
-      />
-      <Tabs.Screen
-        name="novel-settings"
-        options={{
-          title: '小说配置',
-          tabBarIcon: ({ color, focused }) => (
-            <TabIcon
-              color={color}
-              focused={focused}
-              label="C"
-              name={{ ios: 'slider.horizontal.3', android: 'tune', web: 'tune' }}
             />
           ),
         }}
@@ -116,7 +102,7 @@ export default function TabsLayout() {
       <Tabs.Screen
         name="settings"
         options={{
-          title: '系统设置',
+          title: '设置',
           tabBarIcon: ({ color, focused }) => (
             <TabIcon
               color={color}

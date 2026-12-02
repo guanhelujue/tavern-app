@@ -10,7 +10,10 @@ import type {
 } from '@/types/tavern';
 
 export const CHAT_IMPORT_LIMITS = {
-  maxBytes: 12 * 1024 * 1024,
+  maxBytes: 32 * 1024 * 1024,
+  /** Full-book exports with an explicitly high-resolution atlas may carry one large map asset. */
+  maxHighResolutionNovelBytes: 64 * 1024 * 1024,
+  highResolutionMapMinEdge: 2048,
   maxMessages: 20_000,
   maxMessageChars: 500_000,
   maxMemoryItems: 2_000,
@@ -21,6 +24,22 @@ export const CHAT_IMPORT_LIMITS = {
   maxBiographiesPerCharacter: 10_000,
   maxBiographyChars: 500_000,
 } as const;
+
+export function hasHighResolutionNovelMap(value: unknown) {
+  if (!isRecord(value) || !Array.isArray(value.loreMaps)) return false;
+  return value.loreMaps.some((raw) => {
+    if (!isRecord(raw)) return false;
+    const width = typeof raw.width === 'number' ? raw.width : 0;
+    const height = typeof raw.height === 'number' ? raw.height : 0;
+    return width >= CHAT_IMPORT_LIMITS.highResolutionMapMinEdge || height >= CHAT_IMPORT_LIMITS.highResolutionMapMinEdge;
+  });
+}
+
+export function chatSessionBackupMaxBytes(value: unknown) {
+  return isRecord(value) && hasHighResolutionNovelMap(value.novel)
+    ? CHAT_IMPORT_LIMITS.maxHighResolutionNovelBytes
+    : CHAT_IMPORT_LIMITS.maxBytes;
+}
 
 const CHAT_KINDS: readonly ChatSessionKind[] = ['novel'];
 const MESSAGE_ROLES = new Set(['user', 'assistant']);
@@ -95,15 +114,26 @@ function validateWorldbookEntries(value: unknown) {
     if (!isRecord(entry)) {
       return [];
     }
+    const rawKeys = entry.keys;
+    let keys: string[] | string;
+    if (typeof rawKeys === 'string') {
+      keys = rawKeys;
+    } else if (Array.isArray(rawKeys) && rawKeys.every((key): key is string => typeof key === 'string')) {
+      keys = rawKeys;
+    } else {
+      return [];
+    }
     if (
       typeof entry.id !== 'string' ||
-      typeof entry.keys !== 'string' ||
       typeof entry.content !== 'string' ||
       typeof entry.enabled !== 'boolean'
     ) {
       return [];
     }
-    if (entry.id.length > 512 || entry.keys.length > CHAT_IMPORT_LIMITS.maxConfigChars || entry.content.length > CHAT_IMPORT_LIMITS.maxConfigChars) {
+    const keyLength = typeof keys === 'string'
+      ? keys.length
+      : keys.reduce((total, key) => total + key.length, Math.max(0, keys.length - 1));
+    if (entry.id.length > 512 || keyLength > CHAT_IMPORT_LIMITS.maxConfigChars || entry.content.length > CHAT_IMPORT_LIMITS.maxConfigChars) {
       throw new Error('导入文件世界书条目过长。');
     }
     const aliases = Array.isArray(entry.aliases)
@@ -120,7 +150,7 @@ function validateWorldbookEntries(value: unknown) {
     return [
       {
         id: entry.id,
-        keys: entry.keys,
+        keys,
         content: entry.content,
         enabled: entry.enabled,
         ...(aliases.length > 0 ? { aliases } : {}),
@@ -192,6 +222,45 @@ function validateMessage(value: unknown, index: number, sessionId: string): Mess
   };
 }
 
+function sanitizeImportedImageUri(uri: unknown): string | undefined {
+  if (typeof uri !== 'string') return undefined;
+  const trimmed = uri.trim();
+  if (!trimmed) return undefined;
+  if (/^(?:https?:\/\/|data:image\/)/i.test(trimmed)) return trimmed;
+  if (/^novel-images\/[^\\/:*?"<>|]+$/i.test(trimmed) && !trimmed.includes('..')) return trimmed;
+  return undefined;
+}
+
+function sanitizeImportedNovelMedia(novel: Record<string, unknown>): Record<string, unknown> {
+  const next: Record<string, unknown> = { ...novel };
+  if ('coverImageUri' in next) next.coverImageUri = sanitizeImportedImageUri(next.coverImageUri);
+  if ('chatBackgroundUri' in next) next.chatBackgroundUri = sanitizeImportedImageUri(next.chatBackgroundUri);
+  if (Array.isArray(next.cast)) {
+    next.cast = next.cast.map((member) => {
+      if (!isRecord(member)) return member;
+      const copy: Record<string, unknown> = { ...member };
+      if ('portraitUri' in copy) copy.portraitUri = sanitizeImportedImageUri(copy.portraitUri);
+      if (isRecord(copy.dossierV2) && isRecord(copy.dossierV2.private) && 'portraitUri' in copy.dossierV2.private) {
+        copy.dossierV2 = {
+          ...copy.dossierV2,
+          private: { ...copy.dossierV2.private, portraitUri: sanitizeImportedImageUri(copy.dossierV2.private.portraitUri) },
+        };
+      }
+      return copy;
+    });
+  }
+  if (Array.isArray(next.characterDossiers)) {
+    next.characterDossiers = next.characterDossiers.map((dossier) => {
+      if (!isRecord(dossier) || !isRecord(dossier.private) || !('portraitUri' in dossier.private)) return dossier;
+      return {
+        ...dossier,
+        private: { ...dossier.private, portraitUri: sanitizeImportedImageUri(dossier.private.portraitUri) },
+      };
+    });
+  }
+  return next;
+}
+
 function validateNovelBackup(value: unknown): Novel {
   if (!isRecord(value)) {
     throw new Error('导入文件的 novel 字段无效。');
@@ -208,12 +277,37 @@ function validateNovelBackup(value: unknown): Novel {
     }
   }
 
+  if (value.loreCollections !== undefined) {
+    if (!Array.isArray(value.loreCollections) || value.loreCollections.some((item) =>
+      !isRecord(item) || typeof item.id !== 'string' || typeof item.name !== 'string')) {
+      throw new Error('导入文件的 novel.loreCollections 结构无效。');
+    }
+  }
+  if (value.hiddenLoreCollectionIds !== undefined) {
+    if (!Array.isArray(value.hiddenLoreCollectionIds) || value.hiddenLoreCollectionIds.some((id) => typeof id !== 'string')) {
+      throw new Error('导入文件的 novel.hiddenLoreCollectionIds 结构无效。');
+    }
+  }
+  if (value.loreMaps !== undefined) {
+    if (!Array.isArray(value.loreMaps) || value.loreMaps.some((item) => {
+      if (!isRecord(item)) return true;
+      return typeof item.id !== 'string' || !isRecord(item.target) ||
+        (item.target.kind !== 'entry' && item.target.kind !== 'collection') ||
+        typeof item.target.id !== 'string' || typeof item.scale !== 'string' ||
+        typeof item.uri !== 'string' || typeof item.prompt !== 'string' ||
+        typeof item.sourceHash !== 'string' || typeof item.model !== 'string' ||
+        typeof item.updatedAt !== 'string';
+    })) {
+      throw new Error('导入文件的 novel.loreMaps 结构无效。');
+    }
+  }
+
   if (value.outline !== undefined && !isRecord(value.outline)) {
     throw new Error('导入文件的 novel.outline 无效。');
   }
 
   return {
-    ...value,
+    ...sanitizeImportedNovelMedia(value),
     id,
     name,
     createdAt,

@@ -49,15 +49,15 @@ export function NovelMobileChapterHome({ name, worldName, coverUri, chapters, pl
     ListHeaderComponent={<View>
       <View style={styles.identity}>
         {imageUri ? <Image source={{ uri: imageUri }} contentFit="cover" style={styles.cover} accessibilityLabel={name + '封面'} /> : <View style={[styles.cover, styles.coverFallback, { backgroundColor: theme.primaryContainer }]}><MobileIcon name={{ ios: 'book.closed', android: 'auto_stories', web: 'auto_stories' }} size={25} /></View>}
-        <View style={styles.identityCopy}><ThemedText accessibilityRole="header" style={styles.bookTitle}>{name}</ThemedText>
+        <View style={styles.identityCopy}><ThemedText accessibilityRole="header" numberOfLines={2} style={styles.bookTitle}>{name}</ThemedText>
           <ThemedText type="small" themeColor="textSecondary">{chapters.length} 章 · {finalCount} 章已定稿{plannedCount ? ' · 计划 ' + plannedCount + ' 章' : ''}</ThemedText>
           {worldName && worldName !== name ? <ThemedText numberOfLines={1} type="small" themeColor="textSecondary">{worldName}</ThemedText> : null}
         </View>
       </View>
       <View style={[styles.continuePanel, { backgroundColor: theme.primaryContainer }]}>
         <View style={styles.continueHeading}><MobileIcon name={{ ios: 'pencil.line', android: 'edit_note', web: 'edit_note' }} size={20} /><ThemedText type="small" themeColor="primary">{draft ? '接着写 · 第 ' + draft.index + ' 章' : chapters.length ? '下一章 · 第 ' + nextIndex + ' 章' : '从第一章开始'}</ThemedText></View>
-        <ThemedText style={styles.continueTitle}>{draft ? chapterTitle(draft) : nextTitle || (chapters.length ? '让故事继续' : '写下故事的开篇')}</ThemedText>
-        <View style={styles.continueBottom}><ThemedText type="small" themeColor="textSecondary" style={styles.continueHint}>{busy ? '正在生成，请稍候' : draft ? '草稿已保存' : '让想法成为故事'}</ThemedText>
+        {(draft || nextTitle) && <ThemedText numberOfLines={2} style={styles.continueTitle}>{draft ? chapterTitle(draft) : nextTitle}</ThemedText>}
+        <View style={styles.continueBottom}><ThemedText type="small" themeColor="textSecondary" style={styles.continueHint}>{busy ? '正在生成，请稍候' : draft ? '草稿已保存' : ''}</ThemedText>
           <MobileAction label={busy ? '正在生成…' : draft ? '继续写作' : chapters.length ? '写下一章' : '开始写作'} onPress={() => draft ? onOpen(draft.id) : onCreate()} disabled={actionDisabled} icon={{ ios: 'arrow.right', android: 'arrow_forward', web: 'arrow_forward' }} />
         </View>
       </View>
@@ -96,11 +96,11 @@ export function NovelMobileChapterHome({ name, worldName, coverUri, chapters, pl
 }
 
 const styles = StyleSheet.create({
-  list: { flex: 1, width: '100%' }, content: { paddingHorizontal: 20, paddingBottom: 24, width: '100%', maxWidth: 720, alignSelf: 'center' },
+  list: { flex: 1, width: '100%' }, content: { paddingHorizontal: 16, paddingBottom: 24, width: '100%', maxWidth: 720, alignSelf: 'center' },
   identity: { paddingTop: 20, paddingBottom: 20, flexDirection: 'row', gap: 14, alignItems: 'center' }, identityCopy: { flex: 1, minWidth: 0, gap: 4 }, cover: { width: 44, height: 60, borderRadius: 8 }, coverFallback: { justifyContent: 'center', alignItems: 'center' }, bookTitle: { fontFamily: Fonts.serif, fontSize: 26, lineHeight: 36, fontWeight: '600' },
   continuePanel: { borderRadius: 14, padding: 16, gap: 8 }, continueHeading: { flexDirection: 'row', alignItems: 'center', gap: 6 }, continueTitle: { fontFamily: Fonts.serif, fontSize: 22, lineHeight: 32, fontWeight: '600' }, continueBottom: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 10 }, continueHint: { flexGrow: 1 },
   notices: { marginTop: 16, gap: 12 }, directoryHeading: { paddingTop: 16, flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', columnGap: 8 }, sectionTitle: { fontSize: 20, lineHeight: 28, fontWeight: '700', flexGrow: 1 }, headingActions: { flexDirection: 'row', gap: 12 }, filters: { gap: 12, marginTop: 4, marginBottom: 6 },
   search: { flexDirection: 'row', alignItems: 'center', borderWidth: StyleSheet.hairlineWidth, borderRadius: 12, paddingLeft: 12, gap: 8 }, searchInput: { flex: 1, minWidth: 0, minHeight: 44, fontFamily: Fonts.sans, fontSize: 15, paddingVertical: 10 }, clearSearch: { minWidth: 44, minHeight: 44, alignItems: 'center', justifyContent: 'center' },
-  chapter: { minHeight: 82, flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 16, borderBottomWidth: StyleSheet.hairlineWidth }, chapterIndex: { fontSize: 18, lineHeight: 28, fontVariant: ['tabular-nums'], minWidth: 26 }, chapterCopy: { flex: 1, minWidth: 0, gap: 6 }, chapterHeading: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 6 }, chapterTitle: { flex: 1, minWidth: 100, fontSize: 16, lineHeight: 24, fontWeight: '700' }, badge: { paddingHorizontal: 7, paddingVertical: 3, borderRadius: 6 }, badgeLabel: { fontSize: 12, lineHeight: 18 },
+  chapter: { minHeight: 72, flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 12, borderBottomWidth: StyleSheet.hairlineWidth }, chapterIndex: { fontSize: 18, lineHeight: 28, fontVariant: ['tabular-nums'], minWidth: 26 }, chapterCopy: { flex: 1, minWidth: 0, gap: 6 }, chapterHeading: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 6 }, chapterTitle: { flex: 1, minWidth: 100, fontSize: 16, lineHeight: 24, fontWeight: '700' }, badge: { paddingHorizontal: 7, paddingVertical: 3, borderRadius: 6 }, badgeLabel: { fontSize: 12, lineHeight: 18 },
   footer: { marginTop: 20, paddingTop: 12, flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', gap: 12, borderTopWidth: StyleSheet.hairlineWidth }, disabled: { opacity: 0.45 },
 });

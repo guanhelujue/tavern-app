@@ -43,6 +43,14 @@ vi.mock('@/hooks/use-theme', () => ({
   useTheme: () => ({ background: '#fff', surface: '#fff', surfaceElevated: '#fff', surfaceVariant: '#eee', outlineVariant: '#ddd', primary: '#000', primaryContainer: '#eee', onPrimary: '#fff', text: '#000', textSecondary: '#555' }),
 }));
 
+vi.mock('@/store/novel-library-store', () => ({
+  useNovelLibraryStore: (selector: (state: unknown) => unknown) => selector({ entries: [{ id: 'novel-1', name: '测试作品' }] }),
+}));
+vi.mock('@/components/novel-continue/NovelMobileNavigation', () => ({ NovelMobileNavigation: () => <div>作品导航</div> }));
+vi.mock('@/components/novel-workspace/NovelWorkspaceContext', () => ({
+  NovelWorkspaceProvider: ({ children }: { children: React.ReactNode }) => <>{children}</>,
+  useNovelWorkspace: () => ({ openInspiration: vi.fn() }),
+}));
 vi.mock('@/store/tavern-store', () => ({
   useTavernStore: (selector: (state: unknown) => unknown) => selector({ novels: [{ id: 'novel-1', name: '测试作品' }] }),
 }));
@@ -70,15 +78,23 @@ describe('novel workspace desktop boundaries', () => {
     expect(renderToStaticMarkup(<LayoutProbe />)).toContain('mobile');
   });
 
-  it('keeps project navigation focused on writing assets and context management', () => {
+  it('lets the compact knowledge page render its own book navigation', () => {
+    rnState.width = 390;
+    routerState.pathname = '/novel/knowledge/lore/novel-1';
+    const html = renderToStaticMarkup(<DesktopAppShell><span>知识库正文</span></DesktopAppShell>);
+    expect(html).toContain('知识库正文');
+    expect(interactionState.links.size).toBe(0);
+  });
+
+  it('keeps project navigation focused on writing assets and the merged project settings page', () => {
     rnState.width = 1200;
     const html = renderToStaticMarkup(<DesktopAppShell><span>content</span></DesktopAppShell>);
-    expect(html).toContain('上下文管理');
+    expect(html).toContain('作品设定');
     expect(html).not.toContain('状态分析');
     expect(html).not.toContain('路线推演');
     expect(html).not.toContain('一致性检查');
     expect(html).not.toContain('写作设置');
-    expect(interactionState.links).toContain('/novel/workbench/novel-1?focus=context');
+    expect(interactionState.links).toContain('/novel/edit/novel-1');
   });
 
   it('exposes a delete action for every work on the shelf', () => {
@@ -100,6 +116,17 @@ describe('novel workspace desktop boundaries', () => {
     interactionState.handlers.get('删除作品 测试作品')?.();
     expect(onDelete).toHaveBeenCalledWith('novel-1');
     expect(onDelete).toHaveBeenCalledTimes(1);
+    expect(interactionState.handlers.get('删除作品 测试作品')).toBeDefined();
     expect(onOpen).not.toHaveBeenCalled();
+  });
+
+  it('places debug before settings and labels settings without the system prefix', () => {
+    rnState.width = 1200;
+    const html = renderToStaticMarkup(<DesktopAppShell><span>content</span></DesktopAppShell>);
+    const debugIdx = html.indexOf('调试');
+    const settingsIdx = html.indexOf('设置');
+    expect(debugIdx).toBeGreaterThan(-1);
+    expect(settingsIdx).toBeGreaterThan(debugIdx);
+    expect(html).not.toContain('系统设置');
   });
 });

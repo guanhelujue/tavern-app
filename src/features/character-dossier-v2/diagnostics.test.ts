@@ -52,6 +52,16 @@ describe('character dossier diagnostics', () => {
     }));
   });
 
+  it('does not compare age with the device year when no story year is supplied', () => {
+    const dossier = createCharacterDossierV2({ gender: '男' });
+    dossier.public.birthDate = '2004-06-18';
+    const diagnostics = diagnoseCharacterDossier({
+      character: character({ age: '20' }),
+      dossier,
+    });
+    expect(diagnostics).not.toContainEqual(expect.objectContaining({ code: 'age-birthdate-conflict' }));
+  });
+
   it('warns about self/duplicate relations and an empty private profile with an image', () => {
     const dossier = createCharacterDossierV2({ gender: '男' });
     dossier.private.portraitUri = 'file://private.jpg';

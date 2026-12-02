@@ -9,16 +9,14 @@ function read(relativePath: string) {
 }
 
 const storeSource = read('./tavern-store.ts');
-const castEditorSource = read('../components/novel-create/NovelCastEditor.tsx');
-const characterLibrarySource = read('../app/novel/knowledge/characters/[novelId].tsx');
-const portraitPickerSource = read('../components/CharacterPortraitPickerModal.tsx');
+const characterLibrarySource = read('../features/character-dossier-v2/CharacterDossierScreen.tsx');
+const portraitPickerSource = read('../features/character-dossier-v2/CharacterPortraitPickerModal.tsx');
 const portraitUtilsSource = read('../utils/character-card-portraits.ts');
 
 describe('character library cleanup', () => {
   it('does not cap character collections in the store or editors', () => {
     expect(storeSource).not.toContain('maxNovelCast');
     expect(storeSource).not.toContain('MAX_NOVEL_CAST');
-    expect(castEditorSource).not.toContain('maxNovelCast');
     expect(characterLibrarySource).not.toContain('maxNovelCast');
   });
 

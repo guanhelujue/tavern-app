@@ -11,6 +11,8 @@ export type NovelRow = {
   jsonExtra: string;
   storyAnalysisJson?: string;
   canonRevision?: number;
+  aggregateSchemaVersion?: number;
+  storageRevision?: number;
 };
 
 export type MessageRow = {

@@ -94,7 +94,7 @@ export const KeyboardAwareTextInput = forwardRef<NativeTextInput, TextInputProps
   const bounded = focused && props.multiline && context && Platform.OS !== 'web';
   return <NativeTextInput {...props} ref={(value) => { input.current = value; assignRef(forwardedRef, value); }}
     style={[style, bounded && { maxHeight: Math.min(typeof original?.maxHeight === 'number' ? original.maxHeight : cap, cap), minHeight: Math.min(typeof original?.minHeight === 'number' ? original.minHeight : 0, cap), ...(typeof original?.height === 'number' ? { height: Math.min(original.height, cap) } : {}) }]}
-    scrollEnabled={props.scrollEnabled ?? true}
+    scrollEnabled={props.scrollEnabled ?? (Platform.OS === 'web' || !props.multiline || focused || !context)}
     onFocus={(event) => { setFocused(true); if (input.current) context?.focus(input.current, true); onFocus?.(event); }}
     onBlur={(event) => { setFocused(false); if (input.current) context?.blur(input.current); onBlur?.(event); }}
     onSelectionChange={(event) => { onSelectionChange?.(event); reveal(); }}

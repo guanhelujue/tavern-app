@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildImageModelPresetCatalog, buildImageModelRouteCatalog, imageModelDisplayName, resolveImageModelRoute } from './image-model-route-catalog';
+import { buildImageModelPresetCatalog, buildImageModelRouteCatalog, imageModelDisplayName, resolveImageModelProtocol, resolveImageModelRoute } from './image-model-route-catalog';
 import type { ImageProviderConfig } from '@/types/tavern';
 
 const provider = (overrides: Partial<ImageProviderConfig> = {}): ImageProviderConfig => ({
@@ -7,6 +7,14 @@ const provider = (overrides: Partial<ImageProviderConfig> = {}): ImageProviderCo
 });
 
 describe('image model route catalog', () => {
+  it('resolves automatic and absent protocols to the local painting route', () => {
+    for (const protocol of ['auto', undefined] as const) {
+      expect(resolveImageModelProtocol(protocol, 'qwen-image-2.1')).toBe('comfyui');
+      const groups = buildImageModelRouteCatalog({ comfy: provider({ protocol }) }, 'comfy');
+      expect(groups[0].models.find(model => model.key === 'qwen-image-2.1')?.routes[0].providerId).toBe('comfy');
+    }
+  });
+
   it('keeps three model brands and exposes all local models', () => {
     const groups = buildImageModelRouteCatalog({ comfy: provider() });
     expect(groups.find((group) => group.id === 'open-source')?.models.map((item) => item.key)).toEqual(expect.arrayContaining(['qwen-image-2.1', 'moss-image', 'z-image']));
@@ -24,7 +32,9 @@ describe('image model route catalog', () => {
 
   it('keeps remote routes bound only to their configured model', () => {
     const groups = buildImageModelRouteCatalog({ remote: provider({ id: 'remote', protocol: 'openai-compatible', baseUrl: 'https://proxy/v1', modelId: 'gemini-3.1-flash-image' }) });
-    expect(groups.find((group) => group.id === 'gemini')?.models[0].routes[0].providerId).toBe('remote');
+    const routed = groups.find((group) => group.id === 'gemini')?.models.filter((item) => item.routes.length);
+    expect(routed?.map((item) => item.key)).toEqual(['gemini-3.1-flash-image']);
+    expect(routed?.[0].routes[0].providerId).toBe('remote');
     expect(groups.find((group) => group.id === 'open-source')?.models.every((item) => item.routes.length === 0)).toBe(true);
   });
 
@@ -70,6 +80,14 @@ describe('image model route catalog', () => {
     expect(model?.routes[0].modelId).toBe(remote.modelId);
     expect(resolveImageModelRoute({ remote }, remote.modelId, remote.id).modelId).toBe(remote.modelId);
     expect(JSON.stringify(catalog)).not.toContain('secret-value');
+  });
+
+  it('keeps a configured custom model route even when auto protocol cannot infer it', () => {
+    const remote = provider({ id: 'alias', protocol: 'auto', baseUrl: 'http://192.168.3.6:9000', modelId: 'my-image-alias' });
+    const catalog = buildImageModelRouteCatalog({ alias: remote });
+    const route = catalog.flatMap((group) => group.models).find((model) => model.key === 'my-image-alias')?.routes[0];
+    expect(route).toMatchObject({ providerId: 'alias', modelId: 'my-image-alias' });
+    expect(resolveImageModelRoute({ alias: remote }, 'my-image-alias', 'alias').modelId).toBe('my-image-alias');
   });
 
   it('preserves distinct case-sensitive URL paths as separate routes', () => {

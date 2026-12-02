@@ -2,11 +2,18 @@ import { describe, expect, it, vi } from 'vitest';
 
 import {
   buildComfyImageWorkflow,
+  comfyRoot,
   executeComfyWorkflow,
   generateComfyImage,
   uploadComfyImage,
   type ComfyApiSettings,
 } from './comfyui-image-generation';
+import { readNovelImageAsInlineData } from '../utils/novel-images';
+
+it('accepts the LAN status URL copied from a phone browser, including a proxy prefix', () => {
+  expect(comfyRoot('http://192.168.1.20:8188/system_stats')).toBe('http://192.168.1.20:8188');
+  expect(comfyRoot('https://example.com/comfy/system_stats/?test=1')).toBe('https://example.com/comfy');
+});
 
 vi.mock('../utils/novel-images', () => ({
   readNovelImageAsInlineData: vi.fn(async () => ({ mimeType: 'image/png', base64: 'AQIDBA==' })),
@@ -16,6 +23,34 @@ const settings: ComfyApiSettings = { baseUrl: 'http://comfy.test:8188/api?x=1', 
 const models = ['qwen-image-2.1', 'moss-image', 'z-image'] as const;
 
 describe('ComfyUI workflow contracts', () => {
+  it('assembles four context-padded 4K atlas quadrants without changing the diffusion pixel budget', () => {
+    const { graph, width, height } = buildComfyImageWorkflow({
+      model: 'z-image', prompt: 'estuary', width: 4096, height: 4096, atlasTiled4k: true,
+    });
+    expect([width, height]).toEqual([4096, 4096]);
+    expect(graph['7'].inputs).toMatchObject({ width: 1024, height: 1024 });
+    const nodes = Object.values(graph);
+    expect(nodes.filter((node) => node.class_type === 'ImageUpscaleWithModel')).toHaveLength(4);
+    expect(nodes.filter((node) => node.class_type === 'ImageCrop' && node.inputs.width === 544)
+      .map(({ inputs }) => [inputs.x, inputs.y])).toEqual([[0, 0], [480, 0], [0, 480], [480, 480]]);
+    expect(nodes.filter((node) => node.class_type === 'ImageCompositeMasked')
+      .map(({ inputs }) => [inputs.x, inputs.y])).toEqual([[0, 0], [2048, 0], [0, 2048], [2048, 2048]]);
+    expect(graph['90'].inputs.images).toEqual(['47', 0]);
+  });
+
+  it('supports a 2x atlas upscale from a legal latent canvas and downsamples after 4x tiles', () => {
+    const { graph, width, height } = buildComfyImageWorkflow({
+      model: 'z-image', prompt: 'mountain atlas', width: 2048, height: 1344, atlasUpscale: 2,
+    });
+    expect([width, height]).toEqual([2048, 1344]);
+    expect(graph['7'].inputs).toMatchObject({ width: 1024, height: 672 });
+    expect(graph['50']).toMatchObject({ class_type: 'ImageScale', inputs: {
+      upscale_method: 'lanczos', width: 2048, height: 1344, crop: 'disabled',
+    } });
+    expect(graph['90'].inputs.images).toEqual(['50', 0]);
+    expect(Object.values(graph).filter((node) => node.class_type === 'ImageUpscaleWithModel')).toHaveLength(4);
+  });
+
   it.each(models)('builds a valid %s text workflow', (model) => {
     const result = buildComfyImageWorkflow({ model, prompt: 'a room', width: 768, height: 1024, seed: 7 });
     expect(result.mode).toBe('text-to-image');
@@ -40,6 +75,33 @@ describe('ComfyUI workflow contracts', () => {
     }
   });
 
+  it('inserts an ImageCrop node before TavernFitReference only for Qwen 2.1 when face crop is requested', () => {
+    const qwen = buildComfyImageWorkflow({
+      model: 'qwen-image-2.1',
+      prompt: 'clothed portrait',
+      width: 768,
+      height: 1024,
+      referenceNames: ['private.png'],
+      referenceFaceCropBox: { x: 250, y: 40, width: 220, height: 240 },
+    });
+    expect(qwen.graph['21']).toMatchObject({
+      class_type: 'ImageCrop',
+      inputs: { image: ['11', 0], x: 250, y: 40, width: 220, height: 240 },
+    });
+    expect(qwen.graph['12'].inputs.image).toEqual(['21', 0]);
+
+    const zImage = buildComfyImageWorkflow({
+      model: 'z-image',
+      prompt: 'clothed portrait',
+      width: 768,
+      height: 1024,
+      referenceNames: ['private.png'],
+      referenceFaceCropBox: { x: 250, y: 40, width: 220, height: 240 },
+    });
+    expect(zImage.graph['21']).toBeUndefined();
+    expect(zImage.graph['12'].inputs.image).toEqual(['11', 0]);
+  });
+
   it('maps up to four Qwen references and rejects multiple MOSS/Z references', () => {
     const qwen = buildComfyImageWorkflow({ model: 'qwen-image-2.1', prompt: 'cast', referenceNames: ['a', 'b', 'c', 'd'] });
     expect(qwen.graph['4'].inputs).toMatchObject({ 'images.image_1': ['12', 0], 'images.image_2': ['14', 0], 'images.image_3': ['16', 0], 'images.image_4': ['18', 0] });
@@ -54,6 +116,9 @@ describe('ComfyUI workflow contracts', () => {
     expect(() => buildComfyImageWorkflow({ model: 'qwen-image-2.1', prompt: 'x', denoise: 0 })).toThrow('重绘强度');
     expect(() => buildComfyImageWorkflow({ model: 'qwen-image-2.1', prompt: 'x', denoise: 1.1 })).toThrow('重绘强度');
     expect(() => buildComfyImageWorkflow({ model: 'qwen-image-2.1', prompt: 'x', steps: 3 })).toThrow('采样步数');
+    expect(() => buildComfyImageWorkflow({ model: 'qwen-image-2.1', prompt: 'x', width: 2048, height: 1344, atlasUpscale: 3 as never })).toThrow('只能是 2 或 4');
+    expect(() => buildComfyImageWorkflow({ model: 'qwen-image-2.1', prompt: 'x', width: 4096, height: 4096, atlasUpscale: 2, atlasTiled4k: true })).toThrow('只能使用 4 倍');
+    expect(() => buildComfyImageWorkflow({ model: 'qwen-image-2.1', prompt: 'x', width: 2049, height: 1344, atlasUpscale: 2 })).toThrow('整除');
   });
 });
 
@@ -97,6 +162,17 @@ describe('ComfyUI transport contracts', () => {
       return new Response(JSON.stringify({ name: 'actor.png', subfolder: 'tavern' }), { status: 200 });
     });
     await expect(uploadComfyImage('file:///actor.png', settings, fetchImpl)).resolves.toBe('tavern/actor.png');
+  });
+
+  it('passes cancellation into reference-image reading before upload', async () => {
+    const signal = new AbortController().signal;
+    const readMock = vi.mocked(readNovelImageAsInlineData);
+    readMock.mockResolvedValueOnce({ mimeType: 'image/png', base64: 'AQIDBA==', dataUri: 'data:image/png;base64,AQIDBA==' });
+    const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ name: 'actor.png' }), { status: 200 }));
+
+    await uploadComfyImage('https://example.test/actor.png', settings, fetchImpl, signal);
+
+    expect(readMock).toHaveBeenCalledWith('https://example.test/actor.png', signal);
   });
 
   it('submits, polls history, and downloads binary output with auth', async () => {

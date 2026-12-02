@@ -44,4 +44,27 @@ describe('image provider actions', () => {
     store.removeImageProvider(remoteId);
     expect(useTavernStore.getState().imageGenerationSettings).toEqual({ providerId: '', providers: {} });
   });
+
+  it('persists daily/private defaults and syncs modelId edits cleanly', () => {
+    const store = useTavernStore.getState();
+    const remoteId = store.addImageProvider({ name: '反代A', protocol: 'openai-images', auth: 'bearer', baseUrl: 'https://proxy-a.test/v1', modelId: 'gpt-image-1.5' });
+    const extraId = store.addImageProvider({ name: '反代B', protocol: 'openai-images', auth: 'bearer', baseUrl: 'https://proxy-b.test/v1', modelId: 'gpt-image-2' });
+    store.updateImageGenerationSettings({ publicProviderId: remoteId, publicModelId: 'gpt-image-1.5', privateProviderId: 'comfyui', privateModelId: 'moss-image' });
+    store.updateImageProvider(remoteId, { modelId: 'gpt-image-2' });
+    store.removeImageProvider(extraId);
+
+    const current = useTavernStore.getState().imageGenerationSettings;
+    expect(current.publicProviderId).toBe(remoteId);
+    expect(current.publicModelId).toBe('gpt-image-2');
+    expect(current.privateProviderId).toBe('comfyui');
+    expect(current.privateModelId).toBe('moss-image');
+
+    const persisted = useTavernStore.persist.getOptions().partialize(useTavernStore.getState());
+    expect(persisted.imageGenerationSettings).toMatchObject({
+      publicProviderId: remoteId,
+      publicModelId: 'gpt-image-2',
+      privateProviderId: 'comfyui',
+      privateModelId: 'moss-image',
+    });
+  });
 });

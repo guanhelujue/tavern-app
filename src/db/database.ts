@@ -9,7 +9,7 @@ let databasePromise: Promise<SQLiteDatabase> | null = null;
 export function getAppDatabase() {
   if (Platform.OS === 'web') {
     return Promise.reject(
-      new Error('SQLite 仅在 Android/iOS 启用；Web 继续使用兼容存储。'),
+      new Error('SQLite 仅在 Android/iOS 启用；Web 使用 IndexedDB 作品仓储。'),
     );
   }
 

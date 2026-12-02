@@ -2,17 +2,24 @@
   "expo": {
     "name": "酒馆",
     "slug": "tavern-app",
-    "version": "1.2.3",
+    "version": "1.2.21",
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
     "scheme": "tavernapp",
     "userInterfaceStyle": "automatic",
     "ios": {
+      "buildNumber": "25",
       "icon": "./assets/images/icon.png",
-      "supportsTablet": false
+      "supportsTablet": false,
+      "infoPlist": {
+        "NSLocalNetworkUsageDescription": "连接同一局域网内的电脑，使用 ComfyUI 生成并接收图片。",
+        "NSAppTransportSecurity": {
+          "NSAllowsLocalNetworking": true
+        }
+      }
     },
     "android": {
-      "versionCode": 7,
+      "versionCode": 25,
       "predictiveBackGestureEnabled": false,
       "softwareKeyboardLayoutMode": "resize",
       "package": "com.guanhelujue.tavernapp",
@@ -61,10 +68,13 @@
           "name": "guanhelujue"
         }
       ],
-      "./plugins/withAndroidForegroundService.js",
       [
         "expo-build-properties",
         {
+          "android": {
+            "usesCleartextTraffic": true,
+            "buildArchs": ["armeabi-v7a", "arm64-v8a"]
+          },
           "ios": {
             "deploymentTarget": "16.4"
           }
@@ -72,9 +82,7 @@
       ],
       "expo-secure-store",
       "expo-sqlite",
-      "expo-video",
       "expo-image",
-      "expo-web-browser",
       "expo-font"
     ],
     "experiments": {

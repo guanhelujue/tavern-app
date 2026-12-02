@@ -2,8 +2,8 @@ import type { Novel, NovelCastCharacter, NovelCastCharacterPrivacy } from '@/typ
 import {
   formatCharacterAiSummaryForPrompt,
   normalizeCharacterAiSummary,
-} from '@/features/character-dossier-v2/ai-summary';
-import { normalizeCharacterDossierV2 } from '@/features/character-dossier-v2/model';
+} from '@/domain/character-dossier-v2/ai-summary';
+import { normalizeCharacterDossierV2 } from '@/domain/character-dossier-v2/model';
 import {
   ensureNovelDossiers,
   formatCastPrivacyLines,
@@ -235,7 +235,7 @@ export function ensureProtagonistCastMigrated(
     return cast;
   }
 
-  const playerName = novel.playerName.trim();
+  const playerName = (novel.playerName ?? '').trim();
   if (!playerName) {
     return cast;
   }

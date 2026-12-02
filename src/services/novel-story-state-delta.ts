@@ -415,49 +415,6 @@ export function remapBatchDelta(
   };
 }
 
-/**
- * 检测章节编号错位（历史 bug：模型输出绝对章号、引擎按相对编号偏移，
- * 导致 summaries 等章号整体推高，32 章被记到 62 章）。
- * 判据：存在摘要章号超过全书总章数、或摘要数量远多于总章数。
- */
-export function detectMisalignedStoryAnalysis(
-  analysis: NovelStoryAnalysis | null,
-  totalChapters: number,
-): boolean {
-  if (!analysis || totalChapters <= 0) {
-    return false;
-  }
-  if (analysis.chapterSummaries.some((row) => row.chapter > totalChapters || row.chapter < 1)) {
-    return true;
-  }
-  // 摘要数量明显超过总章数（正常应为「每章一条」），即使单条未越界也判定错位。
-  if (analysis.chapterSummaries.length > totalChapters) {
-    return true;
-  }
-  return false;
-}
-
-/**
- * 清空受污染的章号敏感数据，保留 characters / styleProfile
- * （用户可能已通过「全文检索增强」补充过角色档案，不能丢）。
- * 返回可用于全量重新分析的空基座。
- */
-export function resetMisalignedStoryAnalysis(analysis: NovelStoryAnalysis): NovelStoryAnalysis {
-  return {
-    ...analysis,
-    lastAnalyzedChapter: 0,
-    manifest: { ...analysis.manifest, status: 'idle', progress: 0, updatedAt: new Date().toISOString() },
-    checkpoint: undefined,
-    worldFacts: [],
-    characterStates: [],
-    relationships: [],
-    timeline: [],
-    plotThreads: [],
-    hooks: [],
-    chapterSummaries: [],
-  };
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // 增量合并器 —— 用 delta 推进 analysis（保留累积，新值覆盖旧值）
 // ─────────────────────────────────────────────────────────────────────────────
@@ -472,36 +429,43 @@ export function resetMisalignedStoryAnalysis(analysis: NovelStoryAnalysis): Nove
 export function dedupeCharactersInAnalysis(analysis: NovelStoryAnalysis): NovelStoryAnalysis {
   const idRemap = new Map<string, string>();
   const characters: NovelStoryCharacter[] = [];
-  const seenByName = new Map<string, number>();
+  const seenByIdentity = new Map<string, number>();
+  const keysForCharacter = (character: NovelStoryCharacter) => [character.id, character.canonicalId, character.name, ...(character.aliases ?? [])]
+    .map((value) => value?.trim().toLocaleLowerCase()).filter(Boolean) as string[];
 
   for (const character of analysis.characters) {
-    const key = character.name.trim();
-    if (!key) {
+    const identities = keysForCharacter(character);
+    const existingIndex = identities.map((key) => seenByIdentity.get(key)).find((index): index is number => index !== undefined);
+    if (existingIndex === undefined) {
+      const index = characters.length;
+      identities.forEach((key) => seenByIdentity.set(key, index));
       characters.push(character);
       continue;
     }
-    const existingIndex = seenByName.get(key);
-    if (existingIndex === undefined) {
-      seenByName.set(key, characters.length);
-      characters.push(character);
-    } else {
-      const target = characters[existingIndex];
-      const merged: NovelStoryCharacter = { ...target, ...character, id: target.id };
-      const evidence = mergeStringSets(target.evidence, character.evidence);
-      if (evidence) {
-        merged.evidence = evidence;
-      }
-      characters[existingIndex] = merged;
-      idRemap.set(character.id, target.id);
-    }
+    const target = characters[existingIndex];
+    const merged: NovelStoryCharacter = { ...target, ...character, id: target.id, canonicalId: target.canonicalId || target.id };
+    const evidence = mergeStringSets(target.evidence, character.evidence);
+    if (evidence) merged.evidence = evidence;
+    merged.aliases = [...new Set([...(target.aliases ?? []), ...(character.aliases ?? []), target.name, character.name].filter(Boolean))];
+    characters[existingIndex] = merged;
+    for (const key of [...keysForCharacter(target), ...keysForCharacter(character)]) seenByIdentity.set(key, existingIndex);
+    idRemap.set(character.id, target.id);
+    if (character.canonicalId) idRemap.set(character.canonicalId, target.id);
   }
 
+  const identityToId = new Map<string, string>();
+  for (const character of characters) {
+    for (const key of keysForCharacter(character)) identityToId.set(key, character.id);
+  }
+  const resolveStateId = (state: NovelCharacterState) => idRemap.get(state.characterId)
+    ?? identityToId.get(state.characterId.trim().toLocaleLowerCase())
+    ?? (state.displayName ? identityToId.get(state.displayName.trim().toLocaleLowerCase()) : undefined)
+    ?? state.characterId;
   const stateByCharacter = new Map<string, NovelCharacterState>();
   for (const state of analysis.characterStates) {
-    const canonicalId = idRemap.get(state.characterId) ?? state.characterId;
-    const existing = stateByCharacter.get(canonicalId);
-    if (!existing || state.atChapter >= existing.atChapter) {
-      // 关键：value 的 characterId 必须改写为 canonical id，否则与 characters 的 id 失配。
+    const canonicalId = resolveStateId(state);
+    const prior = stateByCharacter.get(canonicalId);
+    if (!prior || (state.locked && !prior.locked) || (state.locked === prior.locked && state.atChapter >= prior.atChapter)) {
       stateByCharacter.set(canonicalId, { ...state, characterId: canonicalId });
     }
   }
@@ -696,30 +660,63 @@ export function mergeDelta(
 
   // characterStates：按 characterId 覆盖为最新；先经 charIdRemap 归一，避免
   // 「characters 已按 name 合并、characterStates 却因 id 漂移各自累积」的重复状态。
+  const identityToCharacterId = new Map<string, string>();
+  for (const character of next.characters) {
+    for (const key of [character.id, character.canonicalId, character.name, ...(character.aliases ?? [])]) {
+      if (key?.trim()) identityToCharacterId.set(key.trim().toLocaleLowerCase(), character.id);
+    }
+  }
+  // Runtime edits may use the cast id while analysis rows use a fresh id.
+  // A saved displayName is the bridge back to the canonical analysis identity.
+  for (const saved of next.characterStates) {
+    const displayName = saved.displayName?.trim().toLocaleLowerCase();
+    const canonicalId = displayName ? identityToCharacterId.get(displayName) : undefined;
+    if (canonicalId && saved.characterId.trim()) identityToCharacterId.set(saved.characterId.trim().toLocaleLowerCase(), canonicalId);
+  }
+  const resolveCharacterId = (value: string, displayName?: string) => charIdRemap.get(value)
+    ?? identityToCharacterId.get(value.trim().toLocaleLowerCase())
+    ?? (displayName ? identityToCharacterId.get(displayName.trim().toLocaleLowerCase()) : undefined)
+    ?? value;
+  const mergeState = (existing: NovelCharacterState | undefined, incoming: NovelCharacterState, characterId: string) => {
+    if (!existing) return { ...incoming, characterId };
+    if (existing.locked && !incoming.locked) return existing;
+    const merged = { ...existing, ...incoming, characterId };
+    for (const key of ['displayName', 'identity', 'age', 'appearance', 'personality', 'inputOverride'] as const) {
+      if (incoming[key] === undefined) merged[key] = existing[key];
+    }
+    return merged;
+  };
   for (const state of delta.characterStates) {
-    const canonicalId = charIdRemap.get(state.characterId) ?? state.characterId;
+    const canonicalId = resolveCharacterId(state.characterId, state.displayName);
     const existingIndex = next.characterStates.findIndex(
-      (item) => item.characterId === canonicalId,
+      (item) => resolveCharacterId(item.characterId, item.displayName) === canonicalId,
     );
     if (existingIndex >= 0) {
-      next.characterStates[existingIndex] = { ...state, characterId: canonicalId };
+      next.characterStates[existingIndex] = mergeState(next.characterStates[existingIndex], state, canonicalId);
     } else {
       next.characterStates.push({ ...state, characterId: canonicalId });
     }
   }
 
-  // relationships：按 from→to 覆盖；id 唯一性由末尾的 normalizeAnalysisEntityIds 统一保证
-  // （模型可能复用 rel-1 等 id，导致渲染 key 冲突）。
-  for (const relation of delta.relationships) {
-    const existingIndex = next.relationships.findIndex(
-      (item) => item.fromCharacter === relation.fromCharacter && item.toCharacter === relation.toCharacter,
-    );
-    if (existingIndex >= 0) {
-      next.relationships[existingIndex] = relation;
-    } else {
-      next.relationships.push(relation);
+  // relationships：按统一人物身份和方向合并；锁定关系（尤其 deleted tombstone）优先于 AI。
+  const relationKey = (from: string, to: string) => `${resolveCharacterId(from)}→${resolveCharacterId(to)}`;
+  const relationByPair = new Map<string, NovelCharacterRelationship>();
+  for (const relation of next.relationships) {
+    const key = relationKey(relation.fromCharacter, relation.toCharacter);
+    const prior = relationByPair.get(key);
+    if (!prior || (relation.locked && !prior.locked) || (relation.locked === prior.locked && relation.atChapter >= prior.atChapter)) {
+      relationByPair.set(key, relation);
     }
   }
+  for (const relation of delta.relationships) {
+    const fromId = resolveCharacterId(relation.fromCharacter);
+    const toId = resolveCharacterId(relation.toCharacter);
+    const key = `${fromId}→${toId}`;
+    const prior = relationByPair.get(key);
+    if (prior?.locked) continue;
+    relationByPair.set(key, { ...relation, fromCharacter: fromId, toCharacter: toId });
+  }
+  next.relationships = [...relationByPair.values()];
 
   // timeline/location/faction/item：事件保留历史，同时给实体 subject 绑定稳定 canonicalId。
   for (const event of delta.timeline) {

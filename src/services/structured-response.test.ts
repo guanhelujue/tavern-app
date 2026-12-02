@@ -8,6 +8,7 @@ describe('recoverStructuredResponse', () => {
     const repair = vi.fn();
     const result = await recoverStructuredResponse<Reply>({ content: '{"items":[1,2' }, { repair });
     expect(JSON.parse(result.content)).toEqual({ items: [1, 2] });
+    expect(result.jsonRecovery.value).toEqual({ items: [1, 2] });
     expect(result.jsonRecovery.status).toBe('recovered');
     expect(repair).not.toHaveBeenCalled();
   });
@@ -19,6 +20,7 @@ describe('recoverStructuredResponse', () => {
       validate: (value) => Array.isArray((value as { items?: unknown }).items) && (value as { items: unknown[] }).items.length >= 3,
     });
     expect(JSON.parse(result.content)).toEqual({ items: [1, 2, 3] });
+    expect(result.jsonRecovery.value).toEqual({ items: [1, 2, 3] });
     expect(result.jsonRecovery.status).toBe('repaired');
     expect(repair).toHaveBeenCalledTimes(1);
     expect(repair.mock.calls[0][0]).toContain('不要编造新的事实');

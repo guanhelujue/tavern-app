@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { getLorePromptContent } from '@/utils/novel-lore';
 import { buildLegacyNovelInput } from '@/features/novel-creation/legacy-novel-adapter';
 import type { Novel } from '@/types/tavern';
 import { buildStoryImportPatch, getStoryImportEntries, parseStoryImportCandidate, storyImportFingerprint, type StoryImportCandidate } from './model';
@@ -45,7 +46,7 @@ describe('story import model', () => {
     expect(entries.find((entry) => entry.kind === 'writing')?.replaces).toContain('作者写作规范');
     expect(entries.find((entry) => entry.kind === 'volume')?.content).toContain('卷末状态：进入大学');
     expect(entries.find((entry) => entry.kind === 'foreshadowing')?.content).toContain('后期揭示');
-    expect(entries.find((entry) => entry.kind === 'lore')?.content).toContain('分类：世界');
+    expect(entries.find((entry) => entry.kind === 'lore')?.content).toContain('分类：世界观 › 运行机制');
   });
   it('matches candidate aliases to standalone dossiers and retains authored content', () => {
     const item = novel(); item.characterDossiers = [{ id: 'd', name: '旧名', aliases: ['小陆'], content: '作者档案', experience: '作者小传', experienceDraft: '', enabled: true, updatedAt: '' }];
@@ -54,11 +55,17 @@ describe('story import model', () => {
     expect(entry.blockedReason).toBeTruthy();
     expect(buildStoryImportPatch(item, input, [entry.id]).patch.cast).toBeUndefined();
   });
-  it('blocks conflicting candidate volumes and existing planned chapter ranges', () => {
+  it('blocks conflicting candidate volumes and existing chapter numbers', () => {
     const input = candidate(); input.volumes.push({ ...input.volumes[0], title: '第二卷' });
-    expect(getStoryImportEntries(input, novel()).filter((entry) => entry.kind === 'volume').every((entry) => entry.blockedReason)).toBe(true);
+    expect(getStoryImportEntries(input, novel()).filter((entry) => entry.kind === 'volume').some((entry) => entry.blockedReason)).toBe(true);
     const item = novel(); item.outline = { summary: '', volumes: [{ id: 'v', title: '旧卷', summary: '', plannedChapterCount: 10, chapters: [] }], updatedAt: '' };
+    expect(getStoryImportEntries(candidate(), item).find((entry) => entry.kind === 'volume')?.blockedReason).toBeUndefined();
+    item.outline.chapters = [{ index: 1, title: '无卷章', goal: '已有章' }];
     expect(getStoryImportEntries(candidate(), item).find((entry) => entry.kind === 'volume')?.blockedReason).toBeTruthy();
+    item.outline.chapters = [];
+    const gapped = candidate();
+    gapped.volumes[0].chapters = [{ ...gapped.volumes[0].chapters[0], index: 3 }];
+    expect(getStoryImportEntries(gapped, item).find((entry) => entry.kind === 'volume')?.blockedReason).toBeUndefined();
   });
   it('rejects wrong section types, duplicate characters, and invented foreshadow chapter numbers', () => {
     expect(() => parseStoryImportCandidate({ characters: '人物文本' }, source)).toThrow('必须是数组');
@@ -83,6 +90,23 @@ describe('story import model', () => {
     expect(parsed.lore[0].evidence).toBe(quote);
     expect(parseStoryImportCandidate({ summary: { content: '相遇与告别', evidence: '相遇。 - 告别。' } }, '- 相遇。\n- 告别。').summary.content).toBe('相遇与告别');
     expect(() => parseStoryImportCandidate({ summary: { content: '设定', evidence: quote.replace('一年的', '十年的') } }, text)).toThrow('原文依据');
+  });
+  it('rejects a lore alias that matches another incoming name', () => {
+    const first = { name: '雾港', aliases: ['旧港'], content: '有码头', evidence: '港口' };
+    const second = { name: '旧港', aliases: [], content: '有商会', evidence: '港口' };
+    expect(() => parseStoryImportCandidate({ lore: [first, second] }, '港口')).toThrow('重复名称');
+  });
+  it('keeps older imports reviewable and uses the supplied summary for long lore', () => {
+    const content = '长设定'.repeat(101);
+    const input = { lore: [{ name: '长设定', content, evidence: '长设定' }] };
+    const legacy = parseStoryImportCandidate(input, content);
+    expect(legacy.warnings.join('')).toContain('缺少摘要');
+    expect(legacy.lore[0].content).toBe(content);
+    const parsed = parseStoryImportCandidate({ lore: [{ ...input.lore[0], aiSummary: '事实摘要' }] }, content);
+    const preview = getStoryImportEntries(parsed, novel());
+    expect(preview.find(entry => entry.kind === 'lore')?.content).toContain('AI 摘要：事实摘要');
+    const saved = buildStoryImportPatch(novel(), parsed, preview.map(entry => entry.id));
+    expect(getLorePromptContent(saved.patch.loreEntries![0])).toBe('事实摘要');
   });
   it('does not discard minus signs or intervening source content as formatting', () => {
     const summary = (quote: string) => ({ summary: { content: '规则', evidence: quote } });

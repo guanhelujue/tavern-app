@@ -14,12 +14,10 @@ const tabLayoutSource = read('../../app/(tabs)/_layout.tsx');
 const backdropSource = read('../ThemeBackdrop.tsx');
 const openingSource = read('../app-opening-sequence.tsx');
 const novelsSource = read('../../app/(tabs)/novels.tsx');
-const novelSettingsSource = read('../../app/(tabs)/novel-settings.tsx');
-const novelPromptDefaultsSource = read('../novel-settings/NovelPromptDefaultsPanel.tsx');
-const systemSettingsSource = read('../../app/explore.tsx');
-const debugSource = read('../../app/debug.tsx');
+const novelSettingsSource = read('../../features/settings/SettingsScreen.tsx');
+const systemSettingsSource = read('../../features/settings/SettingsScreen.tsx');
+const debugSource = read('../../features/debug-console/DebugScreen.tsx');
 const storeSource = read('../../store/tavern-store.ts');
-const knowledgeSource = read('../../app/novel/knowledge/[novelId].tsx');
 const outlineSource = read('../../app/novel/world-outline/[novelId].tsx');
 const dossierBookSource = read('../../features/character-dossier-v2/CharacterDossierBook.tsx');
 
@@ -34,6 +32,11 @@ describe('application visual system contract', () => {
     expect(tabLayoutSource).toContain('SymbolView');
     expect(tabLayoutSource).toContain('tabBarActiveBackgroundColor');
     expect(tabLayoutSource).toContain("tabBarHideOnKeyboard: true");
+    expect(tabLayoutSource.indexOf('name="debug"')).toBeLessThan(tabLayoutSource.indexOf('name="settings"'));
+    expect(tabLayoutSource).toContain("title: '设置'");
+    expect(tabLayoutSource).not.toContain('系统设置');
+    expect(systemSettingsSource).toContain('title="设置"');
+    expect(systemSettingsSource).not.toContain('系统设置');
     expect(tabLayoutSource).toContain('useSafeAreaInsets');
     expect(tabLayoutSource).not.toContain("position: 'absolute'");
     expect(rootLayoutSource).toContain("animation: motionEnabled ? 'fade_from_bottom' : 'none'");
@@ -54,12 +57,11 @@ describe('application visual system contract', () => {
   });
 
   it('keeps novel settings focused on active writing controls', () => {
-    expect(novelSettingsSource).toContain('<NovelWritingExtensionPanel kind="jailbreak"');
-    expect(novelSettingsSource).toContain('<NovelWritingExtensionPanel kind="mod"');
-    expect(novelSettingsSource).toContain('<NovelPromptDefaultsPanel');
+    expect(novelSettingsSource).toContain('<NovelModPanel');
+    expect(novelSettingsSource).not.toContain('NovelAdultKeywordsPanel');
+    expect(novelSettingsSource).not.toContain('NovelWritingExtensionPanel');
     expect(novelSettingsSource).not.toContain('NovelCastLimitPanel');
     expect(novelSettingsSource).not.toContain('NovelPortraitPresetsPanel');
-    expect(novelPromptDefaultsSource).toContain('sectionNumber="03"');
   });
 
   it('uses the live request archive as the entire debug surface', () => {
@@ -92,8 +94,7 @@ describe('application visual system contract', () => {
   });
 
   it('uses one global motion preference for navigation and decorative page reveals', () => {
-    expect(knowledgeSource).toContain('state.appearanceSettings.motionEnabled');
-    expect(outlineSource).toContain('state.appearanceSettings.motionEnabled');
+    expect(outlineSource).toContain('<OutlineWorkspace novelId={novel.id} />');
     expect(dossierBookSource).toContain('state.appearanceSettings.motionEnabled');
     expect(dossierBookSource).toContain('if (!motionEnabled)');
   });

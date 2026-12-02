@@ -18,6 +18,41 @@ describe('local image model catalog', () => {
       protocol: 'comfyui',
       auth: 'none',
     });
+    expect(settings.publicModelId).toBe(DEFAULT_IMAGE_MODEL);
+    expect(settings.privateModelId).toBe(DEFAULT_IMAGE_MODEL);
+  });
+
+  it('keeps the legacy global model for scenes without independent settings', () => {
+    const settings = normalizeImageGenerationSettings({ providerId: 'cloud', providers: {
+      cloud: { modelId: 'legacy-image', baseUrl: 'https://example.test', protocol: 'openai-compatible', auth: 'bearer' },
+    }});
+    expect(settings).toMatchObject({ publicProviderId: 'cloud', publicModelId: 'legacy-image', privateProviderId: 'cloud', privateModelId: 'legacy-image' });
+  });
+
+  it('resolves an empty scene model from that scene provider', () => {
+    const settings = normalizeImageGenerationSettings({ providerId: 'qwen', providers: {
+      qwen: { modelId: 'qwen-image-2.1', baseUrl: 'http://qwen.test', protocol: 'openai-compatible' },
+      moss: { modelId: 'moss-image', baseUrl: 'http://moss.test', protocol: 'openai-compatible' },
+    }, privateProviderId: 'moss', privateModelId: '' });
+    expect(settings.privateProviderId).toBe('moss');
+    expect(settings.privateModelId).toBe('moss-image');
+  });
+
+  it('falls back a deleted scene provider and model as one global pair', () => {
+    const settings = normalizeImageGenerationSettings({ providerId: 'qwen', providers: {
+      qwen: { modelId: 'qwen-image-2.1', baseUrl: 'http://qwen.test', protocol: 'openai-compatible' },
+    }, privateProviderId: 'deleted', privateModelId: 'stale-moss-model' });
+    expect(settings).toMatchObject({ privateProviderId: 'qwen', privateModelId: 'qwen-image-2.1' });
+  });
+
+  it('keeps independent public/private defaults when configured', () => {
+    const settings = normalizeImageGenerationSettings({
+      providerId: 'comfyui',
+      publicProviderId: 'comfyui', publicModelId: 'qwen-image-2.1',
+      privateProviderId: 'comfyui', privateModelId: 'moss-image',
+      providers: { comfyui: { protocol: 'comfyui', modelId: 'qwen-image-2.1' } },
+    });
+    expect(settings).toMatchObject({ publicProviderId: 'comfyui', publicModelId: 'qwen-image-2.1', privateProviderId: 'comfyui', privateModelId: 'moss-image' });
   });
 
   it('preserves a legacy cloud provider and keeps it active', () => {

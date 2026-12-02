@@ -1,9 +1,9 @@
-import type { Novel, NovelCastCharacter, NovelCharacterDossier, WorldbookEntry } from '@/types/tavern';
+import type { Novel, NovelCastCharacter, NovelCharacterDossier } from '@/types/tavern';
 import {
   formatCharacterAiSummaryForPrompt,
   normalizeCharacterAiSummary,
-} from '@/features/character-dossier-v2/ai-summary';
-import { normalizeCharacterDossierV2 } from '@/features/character-dossier-v2/model';
+} from '@/domain/character-dossier-v2/ai-summary';
+import { normalizeCharacterDossierV2 } from '@/domain/character-dossier-v2/model';
 import {
   formatCastRelationsForInject,
   parseRelationsBlockFromContent,
@@ -259,6 +259,8 @@ export function castFromDossier(
     speechStyle: parseLabeledField(content, '语气') || existingCast?.speechStyle || '',
     background: parseLabeledField(content, '背景') || existingCast?.background || '',
     isProtagonist,
+    ...(existingCast?.contextMode ? { contextMode: existingCast.contextMode } : {}),
+    ...(existingCast?.relatedVolumeIds ? { relatedVolumeIds: [...existingCast.relatedVolumeIds] } : {}),
     motive: parseLabeledField(content, '动机') || existingCast?.motive || '',
     strengths: parseLabeledField(content, '优势') || existingCast?.strengths || '',
     weaknesses: parseLabeledField(content, '软肋') || existingCast?.weaknesses || '',
@@ -363,99 +365,6 @@ export function ensureNovelDossiers(novel: Pick<Novel, 'cast' | 'characterDossie
   return syncDossiersWithCast(cast, raw);
 }
 
-/** Trigger keys for a knowledge entry: name + aliases. */
-export function getDossierTriggerKeys(dossier: NovelCharacterDossier): string[] {
-  const name = dossier.name.trim();
-  return [name, ...normalizeAliases(dossier.aliases)].filter(Boolean);
-}
-
-const PRIVACY_LINE_RE =
-  /^(性器官|生殖器|阴茎|阴蒂|胸部|敏感带|气味|性癖|XP|禁忌|雷点|私密常量)\s*[：:]/;
-
-/** Drop privacy labeled lines when NSFW is off (still kept in stored dossier content). */
-export function stripPrivacyFromDossierContent(content: string): string {
-  return content
-    .split('\n')
-    .filter((line) => !PRIVACY_LINE_RE.test(line.trim()))
-    .join('\n')
-    .trim();
-}
-
-/** Inject 定稿经历 only — never include experienceDraft. Strip privacy when NSFW off. */
-function formatDossierInjectContent(
-  dossier: NovelCharacterDossier,
-  nsfwEnabled: boolean,
-): string {
-  const name = dossier.name.trim();
-  const rawContent = dossier.content.trim();
-  const content = nsfwEnabled ? rawContent : stripPrivacyFromDossierContent(rawContent);
-  const parts = [
-    `【角色知识·${name}】`,
-    content ? `设定：\n${content}` : '',
-    dossier.experience.trim() ? `经历：\n${dossier.experience.trim()}` : '',
-  ].filter(Boolean);
-
-  return parts.join('\n');
-}
-
-/**
- * Convert novel character knowledge into worldbook entries
- * so they only inject when mentioned.
- */
-export function dossiersToWorldbookEntries(
-  dossiers: NovelCharacterDossier[],
-  options?: {
-    nsfwEnabled?: boolean;
-    /** Skip protagonists — they are always-on in core memory. */
-    protagonistCastIds?: Set<string>;
-    protagonistNameKeys?: Set<string>;
-    cast?: NovelCastCharacter[];
-  },
-): WorldbookEntry[] {
-  const timestamp = new Date().toISOString();
-  const nsfwEnabled = options?.nsfwEnabled === true;
-  const protagonistCastIds = options?.protagonistCastIds;
-  const protagonistNameKeys = options?.protagonistNameKeys;
-
-  return dossiers
-    .filter((item) => {
-      if (item.enabled === false || item.stale === true || !item.name.trim()) {
-        return false;
-      }
-      if (!(item.content.trim() || item.experience.trim())) {
-        return false;
-      }
-      if (item.castId && protagonistCastIds?.has(item.castId)) {
-        return false;
-      }
-      if (protagonistNameKeys?.has(item.name.trim().toLowerCase())) {
-        return false;
-      }
-      return true;
-    })
-    .map((item) => {
-      const keys = getDossierTriggerKeys(item);
-      const character = options?.cast?.find((character) => character.id === item.castId || character.name.trim() === item.name.trim());
-      const profession = character?.profession.trim() || parseLabeledField(item.content, '职业');
-      if (profession) keys.push(profession);
-      return {
-        id: `novel-knowledge-${item.id}`,
-        keys,
-        content: formatDossierInjectContent(item, nsfwEnabled),
-        enabled: true,
-        ...(item.stale === true ? { stale: true } : {}),
-        createdAt: item.updatedAt || timestamp,
-        updatedAt: item.updatedAt || timestamp,
-      };
-    })
-    .filter((item) => normalizeKeysNonEmpty(item.keys));
-}
-
-function normalizeKeysNonEmpty(keys: string | string[]) {
-  const list = Array.isArray(keys) ? keys : keys.split(',');
-  return list.some((key) => key.trim());
-}
-
 /** Keep identity visible even when the full supporting dossier is not retrieved. */
 export function formatCastRosterForCore(novel: Pick<Novel, 'cast' | 'characterDossiers'>): string {
   const cast = novel.cast ?? [];
@@ -472,7 +381,7 @@ export function formatCastRosterForCore(novel: Pick<Novel, 'cast' | 'characterDo
   const dossiers = ensureNovelDossiers(novel);
   const names = dossiers
     .filter((item) => {
-      if (item.enabled === false || item.stale === true || !item.name.trim()) {
+      if (item.stale === true || !item.name.trim()) {
         return false;
       }
       if (item.castId && protagonistIds.has(item.castId)) {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { NovelOutline } from '@/types/tavern';
-import { addChapterPlan, outlineDifferences, positiveInteger, reorderChapterPlans, updateChapterPlan, updateVolumePlan, volumeRanges } from './model';
+import { addChapterPlan, moveChapterPlan, outlineDifferences, positiveInteger, removeVolumeGroup, reorderChapterPlans, simplifyVolume, updateChapterPlan, updateVolumePlan, volumeOrdinal, volumeRanges } from './model';
 
 function outline(): NovelOutline {
   return {
@@ -16,6 +16,10 @@ function outline(): NovelOutline {
 }
 
 describe('outline workspace editing boundaries', () => {
+  it('formats volume ordinals separately from their names', () => {
+    expect([1, 2, 10, 11, 20, 101].map(volumeOrdinal)).toEqual(['卷一', '卷二', '卷十', '卷十一', '卷二十', '卷一百零一']);
+  });
+
   it('saves volume metadata without replacing or renumbering chapter plans', () => {
     const source = outline();
     const before = JSON.stringify(source);
@@ -36,15 +40,55 @@ describe('outline workspace editing boundaries', () => {
     expect(() => updateChapterPlan(source, 'v1', { index: 99, title: '', goal: '' })).toThrow('不存在');
   });
 
-  it('reserves planned slots of empty volumes and prevents crossing into other volumes', () => {
+  it('counts actual chapters and appends without reserving empty volumes or changing existing indexes', () => {
     const source = outline();
-    expect(volumeRanges(source).map(({ start, end }) => [start, end])).toEqual([[1, 2], [3, 4], [5, 5]]);
-    expect(() => addChapterPlan(source, 'v1')).toThrow('其他卷');
+    expect(volumeRanges(source).map(({ start, end }) => [start, end])).toEqual([[1, 2], [0, 0], [5, 5]]);
+    expect(addChapterPlan(source, 'v1').chapter.index).toBe(6);
     const added = addChapterPlan(source, 'v2');
-    expect(added.chapter.index).toBe(3);
+    expect(added.chapter.index).toBe(6);
     expect(added.outline.volumes[1].chapters).toHaveLength(1);
     expect(added.outline.volumes[2]).toEqual(source.volumes[2]);
     expect(source.volumes[0].chapters).toHaveLength(2);
+  });
+
+  it('creates and edits chapters without volumes, including after existing prose', () => {
+    const empty: NovelOutline = { summary: '主线', volumes: [], updatedAt: '' };
+    const added = addChapterPlan(empty, undefined, [1, 2]);
+    expect(added.chapter.index).toBe(3);
+    expect(added.outline.volumes).toEqual([]);
+    const updated = updateChapterPlan(added.outline, undefined, { ...added.chapter, goal: '抵达山门' });
+    expect(updated.chapters?.[0].goal).toBe('抵达山门');
+    expect(empty.chapters).toBeUndefined();
+    expect(outlineDifferences(empty, updated)).toContainEqual(expect.objectContaining({ key: 'ungrouped-3-goal', after: '抵达山门' }));
+  });
+
+  it('moves a chapter between groups and removes a volume without losing chapter identity or contents', () => {
+    const source = outline();
+    const chapter = source.volumes[0].chapters[0];
+    const ungrouped = moveChapterPlan(source, chapter.index);
+    expect(ungrouped.chapters).toEqual([chapter]);
+    expect(ungrouped.volumes[0].chapters.map((item) => item.index)).toEqual([2]);
+    const regrouped = moveChapterPlan(ungrouped, chapter.index, 'v2');
+    expect(regrouped.chapters).toEqual([]);
+    expect(regrouped.volumes[1].chapters).toEqual([chapter]);
+    const removed = removeVolumeGroup(regrouped, 'v2');
+    expect(removed.chapters).toEqual([chapter]);
+    expect(removed.volumes.map((item) => item.id)).toEqual(['v1', 'v3']);
+    expect(source.volumes[0].chapters).toHaveLength(2);
+    expect(addChapterPlan(removed).chapter.index).toBe(6);
+  });
+
+  it('folds legacy volume constraints into its synopsis once and removes configuration fields', () => {
+    const volume = { ...outline().volumes[0], tone: '轻松', foreshadowing: '不揭示身世', wordsPerChapter: 2500, handoff: { incoming: '抵达学校', outgoing: '成为朋友' } };
+    const simplified = simplifyVolume(volume);
+    expect(simplified.summary).toContain('不揭示身世');
+    expect(simplified.summary).toContain('成为朋友');
+    expect(simplified.tone).toBeUndefined();
+    expect(simplified.handoff).toBeUndefined();
+    expect(simplified.plannedChapterCount).toBeUndefined();
+    expect(simplified.wordsPerChapter).toBeUndefined();
+    expect(simplifyVolume(simplified)).toEqual(simplified);
+    expect(simplified.chapters).toEqual(volume.chapters);
   });
 
   it('reorders chapter plans in fixed number slots and preserves other volumes', () => {

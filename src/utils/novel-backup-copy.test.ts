@@ -55,4 +55,19 @@ describe('copyNovelBackup', () => {
     expect(copy.messages[0].content).toBe('message-1');
     expect(copy.title).toBe('Book');
   });
+
+  it('remaps lore ids used by map targets and atlas pins', () => {
+    const bundle = {
+      version: 5, kind: 'novel', sessionId: 'novel-lore', exportedAt: 'now', title: 'Lore', config: { memory: '' }, messages: [],
+      novel: { id: 'novel-lore', name: 'Lore', createdAt: 'now', updatedAt: 'now', loreCollections: [{ id: 'custom', name: '地点' }],
+        loreEntries: [{ id: 'place-1', name: '地点', type: 'location', collectionId: 'custom' }],
+        loreMaps: [{ id: 'map', target: { kind: 'collection', id: 'atlas-location' }, scale: 'atlas', uri: 'asset://map', prompt: 'atlas-parent:map old place-1', sourceHash: 'h', model: 'm', updatedAt: 'now', pins: [{ entryId: 'place-1', x: 0.5, y: 0.5 }] }] },
+    } as any;
+    const copy = copyNovelBackup(bundle) as any;
+    expect(copy.novel.loreEntries[0].id).not.toBe('place-1');
+    expect(copy.novel.loreEntries[0].collectionId).not.toBe('custom');
+    expect(copy.novel.loreMaps[0].target.id).toBe('atlas-location');
+    expect(copy.novel.loreMaps[0].pins[0].entryId).toBe(copy.novel.loreEntries[0].id);
+    expect(copy.novel.loreMaps[0].prompt).toContain(`atlas-parent:${copy.novel.loreMaps[0].id}`);
+  });
 });

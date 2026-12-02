@@ -6,18 +6,16 @@ import {
   NOVEL_TARGET_WORDS_RANGE,
   type ChapterRule,
 } from '@/constants/novel-continuation';
-import {
-  formatCharacterAiSummaryForPrompt,
-  normalizeCharacterAiSummary,
-} from '@/features/character-dossier-v2/ai-summary';
-import { normalizeCharacterDossierV2 } from '@/features/character-dossier-v2/model';
-import { formatProtagonistAuthority } from '@/utils/novel-player';
-import { getNarrativeNovel, NOVEL_CAST_IDENTITY_RULE } from '@/utils/novel-narrative-context';
-import { buildActiveNovelFoundation } from '@/features/novel-creation/legacy-novel-adapter';
+import { formatApprovedCharacterCardForPrompt, formatStoryCharacterStateForPrompt, selectCurrentStoryCharacterEntries } from '@/services/character-prompt-context';
+import { NOVEL_CAST_IDENTITY_RULE } from '@/utils/novel-narrative-context';
 import { formatNovelForeshadowingContext } from '@/utils/novel-foreshadowing-workspace';
-import { requestCompletionWithUsage } from '@/services/llm';
+import { isTruncationFinishReason, requestCompletionWithUsage } from '@/services/llm';
 import { parseNovelOutlineChapterRevision } from '@/services/novel-outline-chapter-revision';
 import { buildStoryStateCanon } from '@/services/novel-forecast';
+import { getChapterPlans, getVolumeSynopsis } from '@/utils/novel-outline-structure';
+import { buildAuditWorldContext, getLoreActivationMode, getLorePromptContent, getWorldOverviewSegments, shouldSuppressWorldLoreEntry } from '@/utils/novel-lore';
+import { buildContentBanPrompt } from '@/utils/writing-prompt-extensions';
+import type { ContentBanFlags } from '@/constants/content-bans';
 import {
   normalizeNovelOutlineOptions,
 } from '@/utils/novel-outline-options';
@@ -47,21 +45,6 @@ function asString(value: unknown): string {
   return typeof value === 'string' ? value.trim() : '';
 }
 
-function compactCharacterAnchor(character: Novel['cast'][number], maxChars: number): string {
-  if (character.aiSummary && character.dossierV2) {
-    const dossier = normalizeCharacterDossierV2(character.dossierV2, character);
-    return `${character.isProtagonist ? `【主角·${character.name}】\n` : ''}${formatCharacterAiSummaryForPrompt(
-      normalizeCharacterAiSummary(character.aiSummary, character, dossier),
-    )}`.slice(0, maxChars);
-  }
-  const details = [character.personality, character.motive, character.affiliation]
-    .map((part) => part?.trim())
-    .filter(Boolean)
-    .join('；')
-    .slice(0, maxChars);
-  return `- ${character.name}：${details}`;
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // Settings resolution
 // ─────────────────────────────────────────────────────────────────────────────
@@ -69,6 +52,7 @@ function compactCharacterAnchor(character: Novel['cast'][number], maxChars: numb
 export function resolveContinuationSettings(novel: Novel): NovelContinuationSettings {
   const stored = novel.continuationSettings;
   return {
+    recentProseChars: clampInt(stored?.recentProseChars, 15000, 2000, 60000),
     lookbackChapters: clampInt(stored?.lookbackChapters, 3, 0, NOVEL_LOOKBACK_MAX),
     targetWords: clampInt(
       stored?.targetWords,
@@ -117,7 +101,7 @@ export function getNextChapterIndex(novel: Novel): number {
 // ─────────────────────────────────────────────────────────────────────────────
 
 export function auditChapterWithRules(
-  chapter: Pick<NovelChapter, 'content' | 'title'>,
+  chapter: Pick<NovelChapter, 'content' | 'title' | 'targetWords'>,
   rules: ChapterRule[] = DEFAULT_CHAPTER_RULES,
 ): NovelAuditIssue[] {
   const issues: NovelAuditIssue[] = [];
@@ -145,6 +129,32 @@ export function auditChapterWithRules(
       severity: 'high',
       message: `本章过短（仅约 ${chineseChars} 字），可能被截断或内容空洞。`,
     });
+  }
+
+  const firstLine = chapter.content.trimStart().split(/\r?\n/, 1)[0]?.trim() ?? '';
+  const normalizedTitle = chapter.title.trim().replace(/^第\s*\d+\s*章\s*[:：.]?\s*/u, '');
+  const normalizedFirstLine = firstLine.replace(/^第\s*\d+\s*章\s*[:：.]?\s*/u, '');
+  if (chapter.title.trim() && normalizedFirstLine === normalizedTitle && firstLine.length > 0) {
+    issues.push({
+      id: `duplicate-title-${Date.now()}`,
+      category: 'structure',
+      severity: 'medium',
+      message: '正文首行重复了章节标题，显示时会与标题栏重复。',
+    });
+  }
+
+  const targetWords = chapter.targetWords;
+  if (typeof targetWords === 'number' && Number.isFinite(targetWords) && targetWords > 0) {
+    const lowerBound = targetWords * 0.8;
+    const upperBound = targetWords * 1.2;
+    if (chineseChars < lowerBound || chineseChars > upperBound) {
+      issues.push({
+        id: `target-words-${Date.now()}`,
+        category: 'rhythm',
+        severity: 'medium',
+        message: `正文约 ${chineseChars} 字，偏离本章目标 ${targetWords} 字超过 20%。`,
+      });
+    }
   }
 
   return issues;
@@ -192,6 +202,8 @@ const FACT_CHECK_SYSTEM_PROMPT = `你是小说一致性审查助手。用户提�
 要求：
 - 只核对确有依据的问题，不要泛泛而谈；没有发现就返回空数组。
 - 关注：人物死亡后复现、已换地点仍在旧地点、称呼/身份前后矛盾、上一章承诺未兑现、时间线错乱。
+- 对每个相关人物逐项核对姓名、职业/身份、年龄、所属、公开居住地与已确认关系；引用人物卡字段和正文原句作为证据。
+- 不要把不同专业、教材或生活用品直接判定为人物身份冲突；只有人物卡明确字段与正文明确身份互相排斥时才报告问题。
 - 最多输出 8 条 issue。不要输出 JSON 以外的任何文字。`;
 
 export async function factCheckChapter({
@@ -199,15 +211,24 @@ export async function factCheckChapter({
   novel,
   chapter,
   recentChapters,
+  signal,
 }: {
   apiSettings: ApiSettings;
   novel: Novel;
   chapter: Pick<NovelChapter, 'content' | 'title' | 'index'>;
   recentChapters: NovelChapter[];
+  signal?: AbortSignal;
 }): Promise<FactCheckResult> {
-  const anchorText = (novel.cast ?? [])
-    .slice(0, 8)
-    .map((character) => compactCharacterAnchor(character, 500))
+  if (signal?.aborted) throw Object.assign(new Error('审查已取消。'), { name: 'AbortError' });
+  const analysis = novel.novelStoryAnalysis;
+  const anchorText = selectCurrentStoryCharacterEntries(novel, analysis, chapter.content)
+    .map((entry) => {
+      const card = novel.cast.find((item) => item.id === entry.character.id || item.name === entry.character.name || item.aliases?.includes(entry.character.name));
+      const approved = card ? formatApprovedCharacterCardForPrompt(card) : '';
+      const runtime = formatStoryCharacterStateForPrompt(entry.character, entry.state);
+      return [approved, runtime].filter(Boolean).join('；');
+    })
+    .filter(Boolean)
     .join('\n');
 
   const recentText = recentChapters
@@ -217,6 +238,8 @@ export async function factCheckChapter({
 
   const userPrompt = `【前文关键设定】
 ${anchorText || '（无角色锚点）'}
+
+${buildAuditWorldContext(novel, chapter.content, chapter.index)}
 
 【最近前文】
 ${recentText || '（无前文）'}
@@ -238,6 +261,7 @@ ${chapter.content.slice(0, 4000)}
     validateJson: (value) => Boolean(value && typeof value === 'object' && Array.isArray((value as Record<string, unknown>).issues)),
     maxTokens: 1024,
     temperature: 0.2,
+    signal,
   });
 
   const raw = extractJsonObject(result.content);
@@ -388,62 +412,42 @@ function buildOutlineSystemPrompt(
 - 目标要具体可执行，别写空话。不要输出 JSON 以外的文字。`;
 }
 
-function formatOutlineContext(novel: Novel, canon: string): string {
-  novel = getNarrativeNovel(novel);
+export function formatOutlineContext(novel: Novel, canon: string): string {
+  // Share the existing world-context budget while reserving space for each field.
+  let worldBudget = 12000;
+  function worldField(value: string) {
+    const visible = asString(value).slice(0, Math.max(1200, worldBudget));
+    worldBudget = Math.max(0, worldBudget - visible.length);
+    return visible;
+  }
+  const worldName = worldField(novel.worldName);
+  const era = worldField(novel.worldEra);
+  const conflict = worldField(novel.worldConflict);
+  const tone = worldField(novel.worldTone);
+  const rules = worldField(novel.gameRules);
   const setting = [
-    ['小说名', novel.name],
-    ['世界名', novel.worldName],
-    ['时代与技术', novel.worldEra],
-    ['世界冲突', novel.worldConflict],
-    ['叙事基调', novel.worldTone],
-    ['核心主线', novel.mainPlot],
-    ['初始故事状态', novel.projectBrief?.firstChapterGoal || novel.initialStoryState],
-    ['世界规则', novel.gameRules],
-    ['写作风格', novel.writingStyle],
-  ]
-    .filter(([, value]) => asString(value).length > 0)
-    .map(([label, value]) => `${label}：${asString(value).slice(0, 1200)}`)
-    .join('\n');
+    ['小说名', asString(novel.name).slice(0, 1200)],
+    ['世界名', worldName], ['时代背景', era], ['世界冲突', conflict], ['叙事基调', tone],
+    ['核心主线', asString(novel.mainPlot).slice(0, 1200)],
+    ['初始故事状态', asString(novel.projectBrief?.firstChapterGoal || novel.initialStoryState).slice(0, 1200)],
+    ['作者约束', rules], ['写作风格', asString(novel.writingStyle).slice(0, 1200)],
+  ].filter(([, value]) => value).map(([label, value]) => `${label}：${value}`).join('\n');
+  const overviewSegments = getWorldOverviewSegments(era, rules);
 
-  const castText = (novel.cast ?? [])
-    .slice(0, 16)
-    .map((character) => {
-      if (character.aiSummary && character.dossierV2) {
-        return compactCharacterAnchor(character, 800);
-      }
-      const details = [
-        asString(character.profession),
-        asString(character.affiliation),
-        `外貌：${asString(character.appearance)}`,
-        `性格：${asString(character.personality)}`,
-        `说话方式：${asString(character.speechStyle)}`,
-        `背景：${asString(character.background)}`,
-        `动机：${asString(character.motive)}`,
-        `优势：${asString(character.strengths)}`,
-        `弱点：${asString(character.weaknesses)}`,
-      ]
-        .filter((part) => part.length > 0)
-        .join('；');
-      return `- ${character.name}${character.isProtagonist ? '（主角）' : ''}：${details}`;
-    })
-    .join('\n');
-
-  const loreText = (novel.loreEntries ?? [])
-    .filter((entry) => entry.enabled !== false)
-    .slice(0, 24)
-    .map((entry) => `- ${entry.name}：${asString(entry.content).slice(0, 800)}`)
-    .join('\n');
-
-  const foundation = buildActiveNovelFoundation(novel);
+  const loreLines: string[] = [];
+  for (const entry of novel.loreEntries ?? []) {
+    if (getLoreActivationMode(entry) === 'reference' || entry.enabled === false || entry.stale) continue;
+    const content = getLorePromptContent(entry);
+    if (!content || shouldSuppressWorldLoreEntry(entry, overviewSegments, content)) continue;
+    loreLines.push(`- ${entry.name}：${content}`);
+    if (loreLines.length === 24) break;
+  }
 
   return [
     `【小说世界与作者约束】\n${setting || '（未填写结构化世界设定）'}`,
-    foundation ? `【当前创作契约·由现有设定与角色卡生成】\n${foundation.slice(0, 12000)}` : '',
     formatNovelForeshadowingContext(novel),
-    `【角色卡】\n${castText || '（无）'}`,
-    formatProtagonistAuthority(novel.cast),
     NOVEL_CAST_IDENTITY_RULE,
-    loreText ? `【知识库设定】\n${loreText}` : '',
+    loreLines.length ? `【知识库设定】\n${loreLines.join('\n')}` : '',
     canon ? `【状态分析摘要】\n${canon}` : '',
   ]
     .filter(Boolean)
@@ -453,24 +457,25 @@ function formatOutlineContext(novel: Novel, canon: string): string {
 export async function generateOutline({
   apiSettings,
   novel,
+  recentChapters,
   nextChapterIndex,
   route,
   analysis,
-  worldContext,
   userBrief,
   targetChapterCount,
   targetWords,
   chapterCountRange,
+  signal,
+  contentBans,
 }: {
   apiSettings: ApiSettings;
   novel: Novel;
   nextChapterIndex: number;
+  recentChapters?: NovelChapter[];
   /** 已选路线上下文：节拍 / 伏笔推进 / 风险，用于把大纲贴合到该路线。 */
   route?: NovelForecastRoute | null;
   /** 结构化状态分析（与路线推演同源），用于消除大纲与路线的认知偏差。 */
   analysis?: NovelStoryAnalysis | null;
-  /** Optional bounded setting used by quick-travel world outlines. */
-  worldContext?: string;
   /** Author-provided outline seed. Empty means the model plans autonomously. */
   userBrief?: string;
   /** Requested total chapter count for a self-contained world arc. */
@@ -479,7 +484,10 @@ export async function generateOutline({
   targetWords?: number;
   /** Bounded variable chapter count used when restructuring an existing volume. */
   chapterCountRange?: { min: number; max: number };
+  signal?: AbortSignal;
+  contentBans?: Partial<ContentBanFlags>;
 }): Promise<{ outline: NovelOutline; tokens: number }> {
+  if (signal?.aborted) throw Object.assign(new Error('大纲生成已取消。'), { name: 'AbortError' });
   const resolvedOptions = normalizeNovelOutlineOptions({ targetChapterCount, targetWords, userBrief });
   targetChapterCount = resolvedOptions.targetChapterCount;
   targetWords = resolvedOptions.targetWords;
@@ -494,9 +502,8 @@ export async function generateOutline({
     normalizedChapterCountRange.max = normalizedChapterCountRange.min;
   }
 
-  const sample = getFinalChapters(novel)
-    .slice(-4)
-    .map((chapter) => `第${chapter.index}章 ${chapter.title}\n${chapter.content.slice(0, 900)}`)
+  const sample = (recentChapters ?? getFinalChapters(novel).slice(-4))
+    .map((chapter) => `第${chapter.index}章 ${chapter.title}\n${route ? chapter.content.slice(-900) : chapter.content.slice(0, 900)}`)
     .join('\n\n');
 
   // 与路线推演同源的结构化上下文，并始终带入世界、项目 brief、角色和 lore。
@@ -514,21 +521,23 @@ export async function generateOutline({
     : '';
 
   const worldPlanRequirement = targetChapterCount
-    ? `\n\n【本次大纲规格】\n${worldContext ? '这是一个独立小世界，只规划当前小世界。' : '这是正文与续写共同使用的全书大纲。'}必须恰好生成 ${targetChapterCount} 章，总字数目标约 ${targetWords || '未指定'} 字；每章都要有具体标题与可执行的叙事目标。`
+    ? `\n\n【本次大纲规格】\n${route ? '本次追加后续章纲' : '这是全书大纲'}。必须恰好生成 ${targetChapterCount} 章，总字数目标约 ${targetWords || '未指定'} 字；每章都要有具体标题与可执行的叙事目标。`
     : normalizedChapterCountRange
       ? `\n\n【本次大纲规格】\n这是对现有卷结构的重构提案，只规划当前卷；章节数必须在 ${normalizedChapterCountRange.min}-${normalizedChapterCountRange.max} 章之间，由剧情需要决定，总字数目标约 ${targetWords || '未指定'} 字。可以新增、合并、删除或改写章节，但必须保留未被作者指令否定的核心冲突与人物动机。`
     : '';
-  const authorBriefBlock = targetChapterCount || normalizedChapterCountRange
-    ? userBrief?.trim()
-      ? `\n\n【本次作者指令（上下文末尾，必须执行）】\n${userBrief.trim()}`
-      : `\n\n【本次作者指令（上下文末尾）】\n作者未提供额外梗概：请根据${worldContext ? '当前世界设定、任务和人物' : '全书设定、人物与核心冲突'}自主设计完整故事。`
-    : '';
+  const authorBriefBlock = userBrief?.trim()
+    ? `\n\n【本次作者指令（上下文末尾，必须执行）】\n${userBrief.trim()}`
+    : targetChapterCount || normalizedChapterCountRange
+      ? '\n\n【本次作者指令（上下文末尾）】\n作者未提供额外梗概：请根据全书设定、人物与核心冲突自主设计完整故事。'
+      : '';
   const userPrompt = `${contextBlock}
+
+${buildContentBanPrompt(contentBans)}
 
 【前文最近章节】
 ${sample || '（无前文）'}
 
-【当前进度】前文已到第 ${nextChapterIndex - 1} 章，请从第 ${nextChapterIndex} 章开始规划。${routeText}${worldContext ? `\n\n【当前小世界设定】\n${worldContext}` : ''}${worldPlanRequirement}${authorBriefBlock}`;
+【当前进度】请从第 ${nextChapterIndex} 章开始规划。${routeText}${worldPlanRequirement}${authorBriefBlock}`;
 
   const result = await requestCompletionWithUsage({ responseFormat: 'json',
     apiSettings,
@@ -541,6 +550,7 @@ ${sample || '（无前文）'}
       ? Math.min(8192, Math.max(2048, (targetChapterCount ?? normalizedChapterCountRange!.max) * 150))
       : 2048,
     temperature: 0.6,
+    signal,
   });
 
   const payload = (extractJsonObject(result.content) ?? {}) as Record<string, unknown>;
@@ -584,9 +594,10 @@ ${sample || '（无前文）'}
     throw new Error(`大纲生成结果包含 ${chapters.length} 章，目标为 ${targetChapterCount} 章，请重试。`);
   }
 
-  if (targetChapterCount !== undefined) {
+  if (route && !chapters.length) throw new Error('路线大纲没有生成章节，请重试。');
+  if (targetChapterCount !== undefined || route) {
     const expectedIndexes = Array.from(
-      { length: targetChapterCount },
+      { length: chapters.length },
       (_, offset) => nextChapterIndex + offset,
     );
     const actualIndexes = chapters.map((chapter) => chapter.index);
@@ -662,8 +673,8 @@ export async function generateNovelOutlineVolume(
       }
     : undefined;
   const continuityBrief = [
-    existingVolume
-      ? `【当前卷现有大纲】\n卷名：${existingVolume.title}\n卷摘要：${existingVolume.summary}\n章节：${existingVolume.chapters
+      existingVolume
+      ? `【当前卷现有大纲】\n卷名：${existingVolume.title}\n卷梗概与约束：${getVolumeSynopsis(existingVolume)}\n章节：${existingVolume.chapters
         .map((chapter) => `第${chapter.index}章《${chapter.title}》：${chapter.goal}${chapter.characterChange ? `；人物变化：${chapter.characterChange}` : ''}${chapter.foreshadowing ? `；伏笔：${chapter.foreshadowing}` : ''}${chapter.endingHook ? `；章末衔接：${chapter.endingHook}` : ''}`)
           .join('\n')}\n\n这是一次“${operation === 'append' ? '追加章节' : allowVariableChapterCount ? '修改本卷结构' : '修订章节'}”提案。只修改作者提示明确要求的部分，未提及的卷名、摘要、章节目标和交接信息尽量保留，不要因为重新生成而静默丢失作者内容。${allowVariableChapterCount ? '本次允许为了叙事完整性增加、合并或删除章节，不要求与原章节数相同。' : ''}`
       : '',
@@ -734,21 +745,27 @@ export async function generateNovelOutlineChapterRevision({
   apiSettings,
   novel,
   volume,
+  outline,
   chapterIndex,
   instruction,
   analysis,
-  worldContext,
+  requestCompletion = requestCompletionWithUsage,
+  contentBans,
 }: {
   apiSettings: ApiSettings;
   novel: Novel;
-  volume: NovelVolumePlan;
+  volume?: NovelVolumePlan;
+  outline?: NovelOutline;
   chapterIndex: number;
   instruction: string;
   analysis?: NovelStoryAnalysis | null;
-  worldContext?: string;
+  requestCompletion?: typeof requestCompletionWithUsage;
+  contentBans?: Partial<ContentBanFlags>;
 }): Promise<{ chapter: NovelVolumeChapter; tokens: number }> {
-  const targetPosition = volume.chapters.findIndex((chapter) => chapter.index === chapterIndex);
-  const target = volume.chapters[targetPosition];
+  const sourceOutline = outline ?? novel.outline;
+  const plans = volume ? volume.chapters : getChapterPlans(sourceOutline);
+  const targetPosition = plans.findIndex((chapter) => chapter.index === chapterIndex);
+  const target = plans[targetPosition];
   if (!target) throw new Error(`找不到第 ${chapterIndex} 章的大纲。`);
 
   const canon = buildStoryStateCanon(analysis ?? null);
@@ -757,11 +774,11 @@ export async function generateNovelOutlineChapterRevision({
     .slice(-3)
     .map((chapter) => `第${chapter.index}章 ${chapter.title}\n${chapter.content.slice(0, 700)}`)
     .join('\n\n');
-  const volumeOutline = volume.chapters
+  const volumeOutline = plans
         .map((chapter) => `${chapter.index === chapterIndex ? '→' : '-'} 第${chapter.index}章《${chapter.title}》：${chapter.goal}${chapter.characterChange ? `；人物变化：${chapter.characterChange}` : ''}${chapter.foreshadowing ? `；伏笔：${chapter.foreshadowing}` : ''}${chapter.endingHook ? `；章末衔接：${chapter.endingHook}` : ''}${chapter.sceneEnd ? '［场景收束］' : ''}`)
     .join('\n');
 
-  const result = await requestCompletionWithUsage({ responseFormat: 'json',
+  const result = await requestCompletion({ responseFormat: 'json',
     apiSettings,
     messages: [
       {
@@ -770,14 +787,17 @@ export async function generateNovelOutlineChapterRevision({
       },
       {
         role: 'user',
-        content: `${contextBlock}\n\n【最近正文】\n${recentText || '（尚无正文）'}${worldContext ? `\n\n【当前小世界设定】\n${worldContext}` : ''}\n\n【当前卷】\n卷名：${volume.title}\n卷目标：${volume.summary || '（未填写）'}\n节奏基调：${volume.tone || '（未填写）'}\n伏笔边界：${volume.foreshadowing || '（未填写）'}\n卷末状态：${volume.handoff?.outgoing || '（未填写）'}\n\n【本卷章节坐标】\n${volumeOutline}\n\n【只允许修改】\n第${target.index}章《${target.title}》\n当前目标：${target.goal}\n当前人物变化：${target.characterChange || '（未填写）'}\n当前伏笔：${target.foreshadowing || '（未填写）'}\n当前章末衔接：${target.endingHook || '（未填写）'}\n当前是否场景收束：${target.sceneEnd ? '是' : '否'}\n\n【作者修改指令】\n${instruction.trim()}`,
+        content: `${contextBlock}\n\n${buildContentBanPrompt(contentBans)}\n\n【全书主线】\n${sourceOutline?.summary || '（未填写）'}\n\n【最近正文】\n${recentText || '（尚无正文）'}${volume ? `\n\n【所属卷】\n卷名：${volume.title}\n卷梗概与约束：${getVolumeSynopsis(volume) || '（未填写）'}` : '\n\n【所属卷】\n本章为无卷章纲，不补造卷级设定。'}\n\n【本卷章节坐标】\n${volumeOutline}\n\n【只允许修改】\n第${target.index}章《${target.title}》\n当前目标：${target.goal}\n当前人物变化：${target.characterChange || '（未填写）'}\n当前伏笔：${target.foreshadowing || '（未填写）'}\n当前章末衔接：${target.endingHook || '（未填写）'}\n当前是否场景收束：${target.sceneEnd ? '是' : '否'}\n\n【作者修改指令】\n${instruction.trim()}`,
       },
     ],
     purpose: 'outline',
-    maxTokens: 900,
+    maxTokens: 3200,
     temperature: 0.45,
   });
 
+  if (isTruncationFinishReason(result.finishReason)) {
+    throw new Error('模型在输出完整单章修订前达到长度上限。请缩短修改要求或减少需要改动的内容后重试。');
+  }
   const chapter = parseNovelOutlineChapterRevision(extractJsonObject(result.content), target);
 
   return {
@@ -816,6 +836,7 @@ export async function generateOutlineInVolumes(
   let allocatedWords = 0;
 
   for (let offset = 0, volumeNumber = 1; offset < totalChapters; offset += batchSize, volumeNumber += 1) {
+    if (baseInput.signal?.aborted) throw Object.assign(new Error('分卷大纲生成已取消。'), { name: 'AbortError' });
     const chapterCount = Math.min(batchSize, totalChapters - offset);
     const targetWords = baseInput.targetWords === undefined
       ? undefined
@@ -828,6 +849,7 @@ export async function generateOutlineInVolumes(
       targetChapterCount: chapterCount,
       targetWords,
       userBrief: [originalUserBrief, previousHandoff].filter(Boolean).join('\n') || undefined,
+      signal: baseInput.signal,
     });
 
     allVolumes.push(...result.outline.volumes);

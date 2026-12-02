@@ -9,6 +9,7 @@ import { useTheme } from '@/hooks/use-theme';
 import { resolveApiSettings, useTavernStore } from '@/store/tavern-store';
 import type { AiTaskId } from '@/types/tavern';
 import { modelDisplayName } from '@/utils/model-display-name';
+import { useModelPickerHost, type HostedModelPicker } from './ModelPickerHost';
 
 type Props = { task: AiTaskId; disabled?: boolean };
 
@@ -19,6 +20,7 @@ export function TaskModelSelector({ task, disabled = false }: Props) {
   const [visible, setVisible] = useState(false);
   const [hovered, setHovered] = useState(false);
   const [focused, setFocused] = useState(false);
+  const host = useModelPickerHost();
   const meta = AI_TASKS[task];
   const binding = generationSettings.taskModelBindings?.[task];
   const resolved = useMemo(() => {
@@ -41,8 +43,13 @@ export function TaskModelSelector({ task, disabled = false }: Props) {
     state.updateGenerationSettings({ taskModelBindings: rest });
     setVisible(false);
   };
+  const picker: HostedModelPicker = {
+    title: `选择${meta.label}模型`, description: `为${meta.label}单独选择模型。自动记住选择，其他功能不受影响。`,
+    providers, selectedModelId: binding?.modelId ?? resolved?.model, selectedProviderId: binding?.providerId ?? resolved?.providerId,
+    onSelect: select, followOption: { label: '沿用默认模型', description: '跟随设置，取消此功能的固定选择', selected: !binding, onPress: clear },
+  };
   return <View style={styles.root}>
-    <Pressable disabled={disabled} onPress={() => setVisible(true)}
+    <Pressable disabled={disabled} onPress={() => host ? host(picker) : setVisible(true)}
       onHoverIn={() => setHovered(true)} onHoverOut={() => setHovered(false)}
       onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
       accessibilityRole="button" accessibilityLabel={`选择${meta.label}模型`}
@@ -59,12 +66,7 @@ export function TaskModelSelector({ task, disabled = false }: Props) {
       {!binding && <ThemedText style={styles.defaultLabel} themeColor="textMuted">默认</ThemedText>}
       <View style={[styles.chevron, { borderColor: theme.textMuted }]} />
     </Pressable>
-    <ModelRoutePicker visible={visible} title={`选择${meta.label}模型`}
-      description={`为${meta.label}单独选择模型。自动记住选择，其他功能不受影响。`}
-      providers={providers} selectedModelId={binding?.modelId ?? resolved?.model}
-      selectedProviderId={binding?.providerId ?? resolved?.providerId}
-      onClose={() => setVisible(false)} onSelect={select}
-      followOption={{ label: '沿用默认模型', description: '跟随系统设置，取消此功能的固定选择', selected: !binding, onPress: clear }} />
+    {!host && <ModelRoutePicker {...picker} visible={visible} onClose={() => setVisible(false)} />}
   </View>;
 }
 

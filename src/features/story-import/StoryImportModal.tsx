@@ -1,5 +1,6 @@
 import { KeyboardAwareScrollView as ScrollView, KeyboardAwareTextInput as TextInput } from '@/components/ui/KeyboardAwareScrollView';
-import { router, type Href } from 'expo-router';
+import { useNavigation } from 'expo-router';
+import { usePreventRemove } from 'expo-router/react-navigation';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, Platform, Pressable, StyleSheet, View } from 'react-native';
 import { KeyboardSafeModal } from '@/components/ui/KeyboardSafeModal';
@@ -8,7 +9,7 @@ import { ThemedText } from '@/components/themed-text';
 import { useTheme } from '@/hooks/use-theme';
 import { resolveApiSettings, useTavernStore } from '@/store/tavern-store';
 import { confirmAppAction } from '@/utils/app-alert';
-import { getStoryImportEntries, storyImportFingerprint, type StoryImportCandidate, type StoryImportEntry } from './model';
+import { getStoryImportEntries, storyImportFingerprint, type StoryImportCandidate, type StoryImportEntry, type StoryImportReport } from './model';
 import { requestStoryImport, type StoryImportProgress } from './service';
 
 const GROUPS: { kind: StoryImportEntry['kind']; title: string; destination: string }[] = [
@@ -27,10 +28,11 @@ const PROGRESS_LABELS: Record<StoryImportProgress['phase'], string> = {
   validating: '正在核对结果与原文',
 };
 
-export function StoryImportModal({ novelId, visible, onClose, onApplied }: {
-  novelId: string; visible: boolean; onClose: () => void; onApplied: () => void;
+export function StoryImportModal({ novelId, visible, embedded = false, onClose, onNavigate }: {
+  novelId: string; visible: boolean; embedded?: boolean; onClose: () => void; onNavigate: (path: string) => void;
 }) {
   const theme = useTheme();
+  const navigation = useNavigation();
   const novel = useTavernStore((state) => state.novels.find((item) => item.id === novelId));
   const configuredModel = useTavernStore((state) => {
     try {
@@ -48,12 +50,17 @@ export function StoryImportModal({ novelId, visible, onClose, onApplied }: {
   const [progress, setProgress] = useState<StoryImportProgress | null>(null);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [error, setError] = useState('');
-  const [completed, setCompleted] = useState<number | null>(null);
+  const [completed, setCompleted] = useState<StoryImportReport | null>(null);
   const controller = useRef<AbortController | null>(null);
   const entries = useMemo(() => candidate && novel ? getStoryImportEntries(candidate, novel) : [], [candidate, novel]);
   const stale = Boolean(candidate && novel && baseFingerprint !== storyImportFingerprint(novel));
   const selectionCount = entries.filter((entry) => selected.has(entry.id) && !entry.blockedReason).length;
 
+  usePreventRemove(visible && completed === null && (busy || Boolean(source.trim())), ({ data }) => {
+    void confirmAppAction('离开导入资料', busy ? '离开将停止识别，本次未导入的资料不会保留。' : '本次资料尚未导入，离开后不会保留。', { confirmLabel: '放弃并离开' }).then((confirmed) => {
+      if (confirmed) { controller.current?.abort(); navigation.dispatch(data.action); }
+    });
+  });
   useEffect(() => () => controller.current?.abort(), []);
   useEffect(() => {
     if (!busy) return;
@@ -70,12 +77,6 @@ export function StoryImportModal({ novelId, visible, onClose, onApplied }: {
 
   function selectSafeItems(next: StoryImportEntry[]) {
     setSelected(new Set(next.filter((item) => !item.blockedReason && !item.replaces).map((item) => item.id)));
-  }
-
-  async function close() {
-    if (busy && !await confirmAppAction('停止识别', '关闭后停止当前识别，已粘贴的文字仍保留在本页。', { confirmLabel: '停止并关闭' })) return;
-    controller.current?.abort();
-    onClose();
   }
 
   async function recognize() {
@@ -114,9 +115,8 @@ export function StoryImportModal({ novelId, visible, onClose, onApplied }: {
     if (!candidate || stale || busy || !selectionCount) return;
     try {
       const report = useTavernStore.getState().applyNovelStoryImport(novelId, candidate, [...selected], baseFingerprint);
-      setCompleted(report.appliedCount);
+      setCompleted(report);
       setError('');
-      onApplied();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '写入失败，未采用本次结果。');
     }
@@ -126,32 +126,28 @@ export function StoryImportModal({ novelId, visible, onClose, onApplied }: {
     setSelected((previous) => { const next = new Set(previous); if (next.has(id)) next.delete(id); else next.add(id); return next; });
   }
 
-  function navigate(path: string) { onClose(); router.push(path as Href); }
-
   function reset() { setCandidate(null); setSource(''); setError(''); setCompleted(null); setSelected(new Set()); }
 
-  return (
-    <KeyboardSafeModal visible={visible} onRequestClose={() => void close()}>
-      <View style={[styles.overlay, { backgroundColor: theme.scrim }]}>
-        <View style={[styles.sheet, { backgroundColor: theme.surface, borderColor: theme.outlineVariant }]}>
-          <View style={[styles.header, { borderBottomColor: theme.outlineVariant }]}>
-            <View style={styles.flex}>
-              <ThemedText type="subtitle">{completed !== null ? '已写入作品' : candidate ? '核对识别结果' : '粘贴识别故事资料'}</ThemedText>
-              <ThemedText type="small" themeColor="textSecondary">{candidate ? '按内容选择写入，展开条目查看全文与原文依据。' : '把大纲、人物设定和写作要求一起粘贴，AI 会分开整理。'}</ThemedText>
-            </View>
-            <Button label="关闭" onPress={() => void close()} />
-          </View>
-          <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={styles.body}>
+  const sheet = (
+    <View style={[embedded ? styles.embeddedSheet : styles.sheet, { backgroundColor: theme.surface, borderColor: theme.outlineVariant }]}>
+      <View style={[styles.header, { borderBottomColor: theme.outlineVariant }]}>
+        <View style={styles.flex}>
+          <ThemedText type="subtitle">{completed !== null ? '已写入作品' : candidate ? '核对识别结果' : '导入资料'}</ThemedText>
+          <ThemedText type="small" themeColor="textSecondary">{candidate ? '按内容选择写入，展开条目查看全文与原文依据。' : '把大纲、人物设定和写作要求一起粘贴，AI 会分开整理。'}</ThemedText>
+        </View>
+        {!embedded ? <Button label="关闭" onPress={onClose} /> : null}
+      </View>
+      <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={styles.body}>
             {error ? <ThemedText accessibilityRole="alert" themeColor="error">{error}</ThemedText> : null}
             {completed !== null ? (
               <>
-                <ThemedText accessibilityLiveRegion="polite">已写入 {completed} 项。可以进入对应页面继续编辑。</ThemedText>
+                <ThemedText accessibilityLiveRegion="polite">已写入 {completed.appliedCount} 项。</ThemedText>
                 <View style={styles.actions}>
-                  <Button label="查看故事大纲" onPress={onClose} />
-                  <Button label="查看人物" onPress={() => navigate(`/novel/knowledge/characters/${novelId}`)} />
-                  <Button label="查看世界设定" onPress={() => navigate(`/novel/knowledge/lore/${novelId}`)} />
-                  <Button label="查看伏笔" onPress={() => navigate(`/novel/foreshadows/${novelId}`)} />
-                  <Button label="查看写作要求" onPress={() => navigate(`/novel/workbench/${novelId}?focus=settings`)} />
+                  {(completed.kinds.includes('summary') || completed.kinds.includes('volume')) && <Button label="查看故事大纲" onPress={() => onNavigate(`/novel/world-outline/${novelId}`)} />}
+                  {completed.kinds.includes('character') && <Button label="查看人物" onPress={() => onNavigate(`/novel/knowledge/characters/${novelId}`)} />}
+                  {completed.firstLoreCollectionId && <Button label="查看导入的设定" onPress={() => onNavigate(`/novel/knowledge/lore/${novelId}?section=${encodeURIComponent(completed.firstLoreCollectionId!)}`)} />}
+                  {completed.kinds.includes('foreshadowing') && <Button label="查看伏笔" onPress={() => onNavigate(`/novel/foreshadows/${novelId}`)} />}
+                  {completed.kinds.includes('writing') && <Button label="查看写作要求" onPress={() => onNavigate(`/novel/edit/${novelId}`)} />}
                 </View>
                 <Button label="整理另一份资料" onPress={reset} />
               </>
@@ -231,7 +227,17 @@ export function StoryImportModal({ novelId, visible, onClose, onApplied }: {
               <Button primary label={`写入所选 ${selectionCount} 项`} disabled={!selectionCount || stale || busy} onPress={apply} />
             </> : <Button primary label={busy ? '识别中…' : '开始识别'} disabled={busy || !source.trim()} onPress={() => void recognize()} />}
           </View> : null}
-        </View>
+    </View>
+  );
+
+  if (embedded) {
+    return visible ? <View style={styles.embeddedRoot}>{sheet}</View> : null;
+  }
+
+  return (
+    <KeyboardSafeModal visible={visible} onRequestClose={onClose}>
+      <View style={[styles.overlay, { backgroundColor: theme.scrim }]}>
+        {sheet}
       </View>
     </KeyboardSafeModal>
   );
@@ -246,6 +252,8 @@ function Button({ label, onPress, disabled, primary }: { label: string; onPress:
 }
 
 const styles = StyleSheet.create({
+  embeddedRoot: { flex: 1, alignItems: 'center', padding: 12 },
+  embeddedSheet: { flex: 1, width: '100%', maxWidth: 1040, borderWidth: 1, borderRadius: 12, overflow: 'hidden' },
   overlay: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 12 },
   sheet: { width: '100%', maxWidth: 1040, height: '92%', borderWidth: 1, borderRadius: 12, overflow: 'hidden' },
   header: { padding: 20, flexDirection: 'row', alignItems: 'center', gap: 16, borderBottomWidth: 1 },

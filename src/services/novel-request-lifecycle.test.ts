@@ -3,9 +3,25 @@ import { describe, expect, it } from 'vitest';
 import {
   beginNovelMutation,
   beginNovelRequest,
+  createNovelRequestAbortError,
+  deriveNovelRequestFailure,
+  isNovelRequestAbortError,
 } from './novel-request-lifecycle';
 
 describe('novel request lifecycle leases', () => {
+  it('recognizes its own cancellation error without relying on message wording', () => {
+    const error = createNovelRequestAbortError();
+    expect(isNovelRequestAbortError(error)).toBe(true);
+    expect(deriveNovelRequestFailure(error)).toMatchObject({
+      aborted: true,
+      messageStatus: 'cancelled',
+      requestStatus: 'idle',
+    });
+    expect(isNovelRequestAbortError(createNovelRequestAbortError('用户停止了本次生成'))).toBe(true);
+    expect(isNovelRequestAbortError(new DOMException('The operation was stopped', 'AbortError'))).toBe(true);
+    expect(isNovelRequestAbortError(new Error('Network unavailable'))).toBe(false);
+  });
+
   it('mutations block requests and double mutation release restores availability', () => {
     const release = beginNovelMutation('lease-test');
     expect(release).toBeTypeOf('function');

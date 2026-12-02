@@ -59,6 +59,8 @@ describe('applyNovelStoryImport', () => {
     const report = useTavernStore.getState().applyNovelStoryImport(novel.id, imported, selected, storyImportFingerprint(novel));
     const saved = useTavernStore.getState().novels[0];
     expect(report.appliedCount).toBe(2);
+    expect(report.kinds).toEqual(['volume', 'character']);
+    expect(report.firstLoreCollectionId).toBeUndefined();
     expect(saved.outline.summary).toBe('旧主线');
     expect(saved.outline.volumes.some((item: any) => item.title === '新卷')).toBe(true);
     expect(saved.cast.some((item: any) => item.name === '新人物')).toBe(true);
@@ -66,6 +68,17 @@ describe('applyNovelStoryImport', () => {
     expect(saved.writingStyle).toBe('');
     expect(saved.systemPrompt).toBe('作者系统提示');
     expect(saved.outlineVersions.length).toBe(2);
+  });
+
+  it('opens the visible collection that received the selected lore', () => {
+    const novel = { ...makeNovel(), hiddenLoreCollectionIds: ['atlas-world'] };
+    useTavernStore.setState({ novels: [novel] });
+    const imported = candidate();
+    const selected = getStoryImportEntries(imported, novel).filter(entry => entry.kind === 'lore').map(entry => entry.id);
+    const report = useTavernStore.getState().applyNovelStoryImport(novel.id, imported, selected, storyImportFingerprint(novel));
+    expect(report.kinds).toEqual(['lore']);
+    expect(report.firstLoreCollectionId).toBe('atlas-custom');
+    expect(useTavernStore.getState().novels[0].loreEntries[0].collectionId).toBe(report.firstLoreCollectionId);
   });
 
   it('rejects a stale preview before making a partial write', async () => {

@@ -251,65 +251,78 @@ async function readGeminiSseStream(
   let promptTokens: number | undefined;
   let completionTokens: number | undefined;
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) {
-      break;
+  const processLine = (line: string) => {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('data:')) {
+      return;
     }
 
-    buffer += decoder.decode(value, { stream: true });
-    const chunks = buffer.split('\n');
-    buffer = chunks.pop() ?? '';
+    const payload = trimmed.slice(5).trim();
+    if (!payload || payload === '[DONE]') {
+      return;
+    }
 
-    for (const line of chunks) {
-      const trimmed = line.trim();
-      if (!trimmed.startsWith('data:')) {
-        continue;
+    let data: GeminiNativeResponse;
+    try {
+      data = JSON.parse(payload) as GeminiNativeResponse;
+    } catch {
+      return;
+    }
+
+    if (data.error?.message) {
+      throw new Error(data.error.message);
+    }
+
+    const split = splitThoughtParts(data.candidates?.[0]?.content?.parts);
+    const piece = split.content;
+    // Native SSE chunks are incremental text parts (not full cumulative snapshots).
+    if (piece) {
+      content += piece;
+      onDelta?.(piece);
+    }
+    if (split.reasoningContent) {
+      reasoningContent += split.reasoningContent;
+      onReasoningDelta?.(split.reasoningContent);
+    }
+
+    const mapped = mapGeminiFinishReason(
+      data.candidates?.[0]?.finishReason,
+      data.promptFeedback?.blockReason,
+    );
+    if (mapped) {
+      finishReason = mapped;
+    }
+
+    if (typeof data.usageMetadata?.promptTokenCount === 'number') {
+      promptTokens = data.usageMetadata.promptTokenCount;
+    }
+    if (typeof data.usageMetadata?.candidatesTokenCount === 'number') {
+      completionTokens = data.usageMetadata.candidatesTokenCount;
+    }
+  };
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        buffer += decoder.decode();
+        if (buffer) {
+          processLine(buffer);
+          buffer = '';
+        }
+        break;
       }
 
-      const payload = trimmed.slice(5).trim();
-      if (!payload || payload === '[DONE]') {
-        continue;
-      }
+      buffer += decoder.decode(value, { stream: true });
+      const chunks = buffer.split('\n');
+      buffer = chunks.pop() ?? '';
 
-      let data: GeminiNativeResponse;
-      try {
-        data = JSON.parse(payload) as GeminiNativeResponse;
-      } catch {
-        continue;
-      }
-
-      if (data.error?.message) {
-        throw new Error(data.error.message);
-      }
-
-      const split = splitThoughtParts(data.candidates?.[0]?.content?.parts);
-      const piece = split.content;
-      // Native SSE chunks are incremental text parts (not full cumulative snapshots).
-      if (piece) {
-        content += piece;
-        onDelta?.(piece);
-      }
-      if (split.reasoningContent) {
-        reasoningContent += split.reasoningContent;
-        onReasoningDelta?.(split.reasoningContent);
-      }
-
-      const mapped = mapGeminiFinishReason(
-        data.candidates?.[0]?.finishReason,
-        data.promptFeedback?.blockReason,
-      );
-      if (mapped) {
-        finishReason = mapped;
-      }
-
-      if (typeof data.usageMetadata?.promptTokenCount === 'number') {
-        promptTokens = data.usageMetadata.promptTokenCount;
-      }
-      if (typeof data.usageMetadata?.candidatesTokenCount === 'number') {
-        completionTokens = data.usageMetadata.candidatesTokenCount;
+      for (const line of chunks) {
+        processLine(line);
       }
     }
+  } finally {
+    reader.releaseLock();
   }
 
   return {
@@ -360,9 +373,6 @@ export async function completeGeminiNative({
   const queryParts: string[] = [];
   if (streaming) {
     queryParts.push('alt=sse');
-  }
-  if (key) {
-    queryParts.push(`key=${encodeURIComponent(key)}`);
   }
   const query = queryParts.length ? `?${queryParts.join('&')}` : '';
   const url = `${root}/models/${encodeURIComponent(modelId)}:${action}${query}`;

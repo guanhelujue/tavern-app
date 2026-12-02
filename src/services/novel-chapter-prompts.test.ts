@@ -36,10 +36,41 @@ describe('novel prompt authority in chapter writing', () => {
 
   it('retains earlier prose as continuity material without imposing its viewpoint', () => {
     const result = buildRewriteContext({ ...input, novelSystemPrompt: customPrompt, chapterIndex: 2, lastChapter: chapter, recentChapters: [chapter] });
-    expect(result.systemPrompt).toContain('【上一章结尾】');
+    expect(result.systemPrompt).toContain('【近期正文】');
     expect(result.systemPrompt).toContain(chapter.content);
     expect(result.userPrompt).toContain('第2章');
     expect(result.userPrompt).not.toContain('保持叙事视角与语言风格与前文一致');
+  });
+
+  it('injects only caller-selected prior event evidence on both writing paths', () => {
+    const evidence = {
+      eventId: 'event-mist-valley', label: '雾隐秘境并肩作战', sourceChapterIndex: 18,
+      sourceChapterId: 'chapter-18', sourceRevisionId: 'revision-18',
+      excerpt: 'A替B挡下石兽的冲击，B随后握住A的手腕，把他拖出裂隙。',
+    } as const;
+    const first = buildRewriteContext({ ...input, chapterIndex: 50, eventEvidence: [evidence] });
+    expect(first.systemPrompt).toContain('已选事件原文证据');
+    expect(first.systemPrompt).toContain(evidence.excerpt);
+    const continuation = buildRewriteContext({
+      ...input, chapterIndex: 50, currentDraftContent: 'A和B在门外重逢。', eventEvidence: [evidence],
+    });
+    expect(continuation.systemPrompt).toContain(evidence.excerpt);
+    expect(buildRewriteContext({ ...input, chapterIndex: 50 }).systemPrompt).not.toContain('已选事件原文证据');
+  });
+
+  it('does not inject evidence sourced from the current or a future chapter', () => {
+    const result = buildRewriteContext({
+      ...input,
+      chapterIndex: 50,
+      eventEvidence: [
+        { eventId: 'past', sourceChapterIndex: 18, sourceChapterId: 'c18', excerpt: '过去证据' },
+        { eventId: 'current', sourceChapterIndex: 50, sourceChapterId: 'c50', excerpt: '当前证据' },
+        { eventId: 'future', sourceChapterIndex: 51, sourceChapterId: 'c51', excerpt: '未来证据' },
+      ],
+    });
+    expect(result.systemPrompt).toContain('过去证据');
+    expect(result.systemPrompt).not.toContain('当前证据');
+    expect(result.systemPrompt).not.toContain('未来证据');
   });
 
   it('keeps all selected chapter excerpts beyond twenty when the budget permits', () => {
@@ -47,15 +78,19 @@ describe('novel prompt authority in chapter writing', () => {
     const result = buildRewriteContext({ ...input, recentChapters: history, lastChapter: history.at(-1)!, maxContextChars: 20000 });
     for (const item of history) expect(result.systemPrompt).toContain(item.content);
     const bounded = buildRewriteContext({ ...input, recentChapters: history.map(item => ({ ...item, content: '长正文'.repeat(1000) })), maxContextChars: 1000 });
-    expect(bounded.systemPrompt).toContain('【上下文已按预算裁剪】');
+    expect(bounded.systemPrompt).not.toContain('【上下文已按预算裁剪】');
   });
 
   it('audits against the novel prompt while retaining the audit JSON contract', async () => {
     const completion = vi.fn<LlmCompletion>(async () => ({ content: '{"score":95,"issues":[]}' }));
-    await auditRewriteChapter({ ...input, novelSystemPrompt: customPrompt, chapter, completion });
+    await auditRewriteChapter({ ...input, novelSystemPrompt: customPrompt, chapter, completion,
+      characterContext: '【邱楚逸】职业：信息安全专业学生；居住地：春华院5号楼317室' });
     const messages = completion.mock.calls[0][0];
     expect(messages[0].content).toContain('输出严格为 JSON');
     expect(messages[1].content).toContain(customPrompt);
+    expect(messages[1].content).toContain('居住地：春华院5号楼317室');
+    expect(messages[0].content).toContain('evidence 必须同时引用人物卡字段与正文原句');
+    expect(messages[0].content).toContain('不要把不同专业的教材');
   });
 
   it('preserves novel instructions during automatic revision', async () => {

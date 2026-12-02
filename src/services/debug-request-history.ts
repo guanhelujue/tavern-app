@@ -61,7 +61,7 @@ export const MAX_DEBUG_HISTORY = 200;
  */
 export const DEBUG_PURPOSE_CATALOG = [
   'novel-chat',
-  'direct-plan',
+  'rewrite-write',
   'outline',
   'utility-memory',
   'chapter-write',
@@ -75,20 +75,20 @@ export const DEBUG_PURPOSE_CATALOG = [
   'character-agent',
   'character-relations',
   'character-chat',
-  'editor-agent',
   'character-enrich',
   'utility',
   'utility-create',
   'utility-experience',
-  'utility-routes',
   'create-workshop',
   'create-framework',
+  'create-world',
+  'create-world-coverage-audit',
   'create-cast',
   'create-lore',
+  'create-lore-dossier',
+  'create-lore-summary',
   'create-supporting',
   'create-supporting-candidates',
-  'create-quick-travel-system',
-  'create-quick-travel-world',
   'story-state-analyze',
   'story-state-analyze-retry',
 ] as const;
@@ -110,14 +110,8 @@ export function normalizeDebugPurpose(purpose?: string): string {
 
 export type DebugRequestCategory = 'writing' | 'collaboration' | 'support' | 'image';
 
-const WRITING_PURPOSES = new Set(['novel-chat', 'chapter-write', 'rewrite']);
-const COLLABORATION_PURPOSES = new Set([
-  'direct-plan',
-  'character-agent',
-  'character-relations',
-  'character-chat',
-  'editor-agent',
-]);
+const WRITING_PURPOSES = new Set(['novel-chat', 'rewrite-write', 'chapter-write', 'rewrite']);
+const COLLABORATION_PURPOSES = new Set(['character-agent', 'character-relations', 'character-chat']);
 
 /** Broad operational lane used by the debug page's three primary filters. */
 export function getDebugRequestCategory(purpose?: string): DebugRequestCategory {
@@ -151,6 +145,18 @@ export function clearDebugRequestHistory(): void {
   notifyListeners();
 }
 
+function sanitizeBaseUrl(raw: string): string {
+  try {
+    const parsed = new URL(raw);
+    parsed.username = '';
+    parsed.password = '';
+    parsed.search = '';
+    return parsed.toString().replace(/\/+$/, '');
+  } catch {
+    return raw.split('?')[0] ?? raw;
+  }
+}
+
 export function recordDebugSnapshot(partial: DebugRequestSnapshotInput): string {
   const id = `request-${++nextSnapshotId}`;
   const snapshot: DebugRequestSnapshot = {
@@ -162,7 +168,7 @@ export function recordDebugSnapshot(partial: DebugRequestSnapshotInput): string 
     steps: partial.steps,
     at: partial.at ?? new Date().toISOString(),
     model: partial.model,
-    baseUrl: partial.baseUrl,
+    baseUrl: sanitizeBaseUrl(partial.baseUrl),
     providerId: partial.providerId,
     providerName: partial.providerName,
     streaming: partial.streaming,

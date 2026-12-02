@@ -13,7 +13,7 @@ export type CreationDraftPort = {
   clear(): Promise<void>;
 };
 
-export type BlueprintGeneratorPort = (seed: string) => Promise<StoryBlueprint[]>;
+export type BlueprintGeneratorPort = (seed: string, signal?: AbortSignal) => Promise<StoryBlueprint[]>;
 export type NovelCommitPort = (blueprint: StoryBlueprint) => Promise<string> | string;
 
 export type NovelCreation = {
@@ -87,7 +87,7 @@ export function createNovelCreation({
       }
       if (event.type === 'generate-ideas') {
         try {
-          const proposals = await generateBlueprints(session.seed);
+          const proposals = await generateBlueprints(session.seed, event.signal);
           if (proposals.length === 0) throw new Error('没有生成可用的故事方案。');
           return persist(nextSession(session, {
             step: 'ideas',
@@ -101,8 +101,13 @@ export function createNovelCreation({
         }
       }
       if (event.type === 'choose-idea') {
-        const blueprint = session.proposals.find((item) => item.id === event.id);
-        if (!blueprint) return persist(nextSession(session, { error: '找不到这个故事方案，请重新生成。' }));
+        const selected = session.proposals.find((item) => item.id === event.id);
+        if (!selected) return persist(nextSession(session, { error: '找不到这个故事方案，请重新生成。' }));
+        // Raw blocks are pieces of one reply, not independently usable outline options.
+        const premise = selected.unparsed
+          ? session.proposals.filter((item) => item.unparsed).map((item) => item.premise).join('')
+          : selected.premise;
+        const blueprint = { ...(session.blueprint ?? selected), premise, unparsed: selected.unparsed };
         return persist(nextSession(session, { step: 'blueprint', blueprint, error: undefined }));
       }
       if (event.type === 'start-blank') {
@@ -123,7 +128,7 @@ export function createNovelCreation({
       if (event.type === 'back-to-seed') {
         return persist(nextSession(session, {
           step: 'seed',
-          seed: session.seed || session.blueprint?.setting || '',
+          seed: session.seed || session.blueprint?.premise || session.blueprint?.setting || '',
           error: undefined,
         }));
       }
@@ -134,7 +139,7 @@ export function createNovelCreation({
     },
 
     async commit(session) {
-      if (!session.blueprint) throw new Error('请先填写世界名称和世界内容。');
+      if (!session.blueprint) throw new Error('请先填写作品名称和故事主线。');
       const missing = validateBlueprint(session.blueprint);
       if (missing.length > 0) throw new Error(`请补全：${missing.join('、')}。`);
       const novelId = await commitNovel(session.blueprint);

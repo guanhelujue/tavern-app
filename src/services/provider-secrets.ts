@@ -128,12 +128,19 @@ export async function loadProviderSecrets(
   }
 
   const providerKeys: Record<string, string> = {};
+  let failedCount = 0;
   for (const provider of Object.values(providers)) {
     const id = provider.id.trim();
     if (!id) {
       continue;
     }
-    const existing = await SecureStore.getItemAsync(providerSecretKey(id));
+    let existing: string | null = null;
+    try {
+      existing = await SecureStore.getItemAsync(providerSecretKey(id));
+    } catch {
+      failedCount += 1;
+      continue;
+    }
     const legacy = provider.apiKey?.trim() ?? '';
     if (existing?.trim()) {
       providerKeys[id] = existing.trim();
@@ -146,6 +153,7 @@ export async function loadProviderSecrets(
   return {
     providerKeys,
     available: true,
+    warning: failedCount > 0 ? '部分厂商的 API Key 无法从安全存储读取，请在设置中重新填写。' : undefined,
   };
 }
 

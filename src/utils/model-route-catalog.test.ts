@@ -38,4 +38,16 @@ describe('model route catalog', () => {
 
     expect(groups).toEqual([]);
   });
+
+  it('keeps version-prefixed GLM and protocol-proxied Gemini routes discoverable', () => {
+    const groups = buildModelRouteCatalog({
+      glm: provider('glm', 'GLM 反代', ['glm-4.5-air']),
+      geminiProxy: provider('gemini-proxy', 'Gemini 反代', ['models/gemini-3-flash']),
+    });
+
+    expect(groups.find((group) => group.id === 'glm')?.models[0].label).toBe('glm 4.5 air');
+    expect(groups.find((group) => group.id === 'gemini')?.models[0].routes).toEqual([
+      expect.objectContaining({ providerId: 'gemini-proxy', modelId: 'models/gemini-3-flash' }),
+    ]);
+  });
 });

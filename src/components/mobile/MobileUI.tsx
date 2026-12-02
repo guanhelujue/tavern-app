@@ -63,7 +63,7 @@ export function MobileEmptyState({ title, description, icon, action }: { title: 
 
 export const mobileStyles = StyleSheet.create({
   page: { flex: 1 },
-  content: { paddingHorizontal: 20, paddingTop: 20, paddingBottom: 32, gap: 20, width: '100%', maxWidth: 720, alignSelf: 'center' },
+  content: { paddingHorizontal: 16, paddingTop: 20, paddingBottom: 32, gap: 20, width: '100%', maxWidth: 720, alignSelf: 'center' },
   header: { minHeight: 56, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 16, gap: 8, borderBottomWidth: StyleSheet.hairlineWidth },
   headerCopy: { flex: 1, minWidth: 0, gap: 2 }, headerTitle: { fontSize: 18, lineHeight: 26, fontWeight: '700' },
   back: { minWidth: 44, minHeight: 48, flexDirection: 'row', alignItems: 'center', gap: 4, paddingRight: 8 },

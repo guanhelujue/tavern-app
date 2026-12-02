@@ -62,6 +62,7 @@ export async function generateCharacterBiography({
   nsfwEnabled,
   writingExtensions,
   maxTokens,
+  signal,
 }: {
   apiSettings: ApiSettings;
   character: NovelCastCharacter;
@@ -70,6 +71,7 @@ export async function generateCharacterBiography({
   nsfwEnabled: boolean;
   writingExtensions?: Partial<ContentStyleSettings>;
   maxTokens?: number;
+  signal?: AbortSignal;
 }) {
   const authorRequest = request.trim();
   if (!authorRequest) throw new Error('请先写下你想看的内容。');
@@ -82,6 +84,7 @@ export async function generateCharacterBiography({
     purpose: 'create-character-biography',
     temperature: Math.max(0.72, Math.min(apiSettings.temperature, 1.02)),
     maxTokens: outputBudget,
+    signal,
     messages: [
       { role: 'system', content: CHARACTER_BIOGRAPHY_SYSTEM_PROMPT },
       {

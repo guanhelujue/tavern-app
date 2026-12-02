@@ -4,6 +4,8 @@ export type StructuredJsonRecovery = {
   status: 'recovered' | 'repaired' | 'partial';
   rawContent: string;
   diagnostics: string[];
+  /** Parsed value ready for callers; content remains available for compatibility. */
+  value?: unknown;
 };
 
 export type StructuredResponseOptions<T> = {
@@ -23,9 +25,9 @@ function checkAbort(signal?: AbortSignal) {
   }
 }
 
-function isUsable(value: unknown, validate?: (value: unknown) => boolean) {
+function isUsable(value: unknown, validate?: (value: unknown) => boolean, onError?: (error: unknown) => void) {
   if (value === undefined || value === null) return false;
-  try { return validate ? validate(value) : (typeof value === 'object'); } catch { return false; }
+  try { return validate ? validate(value) : (typeof value === 'object'); } catch (error) { onError?.(error); return false; }
 }
 
 function withCombinedUsage<T extends { content: string }>(first: T, second: T): T {
@@ -56,18 +58,21 @@ export async function recoverStructuredResponse<T extends { content: string }>(
   checkAbort(options.signal);
   const initial = inspectAiJson(first.content);
   const initialParsed = initial.value !== undefined;
-  const initialUsable = isUsable(initial.value, options.validate);
+  let initialValidationError: unknown;
+  const initialUsable = isUsable(initial.value, options.validate, error => { initialValidationError = error; });
   const allowPartial = options.allowPartial !== false;
   if (initialUsable && (allowPartial || initial.status !== 'partial')) {
     if (initial.status === 'complete' && !initial.diagnostics.length) {
-      return resultWithRecovery(first, { status: 'recovered', rawContent: first.content, diagnostics: [] });
+      return resultWithRecovery(first, { status: 'recovered', rawContent: first.content, diagnostics: [], value: initial.value });
     }
     return resultWithRecovery({ ...first, content: JSON.stringify(initial.value) }, {
-      status: initial.status === 'partial' ? 'partial' : 'recovered', rawContent: first.content, diagnostics: initial.diagnostics,
+      status: initial.status === 'partial' ? 'partial' : 'recovered', rawContent: first.content, diagnostics: initial.diagnostics, value: initial.value,
     });
   }
 
-  const diagnostics = initial.diagnostics.length ? initial.diagnostics : ['结构化回复未通过校验'];
+  const diagnostics = initial.diagnostics.length
+    ? initial.diagnostics
+    : [initialValidationError instanceof Error ? initialValidationError.message : '结构化回复未通过校验'];
   const boundedRaw = first.content.slice(0, 12000);
   const prompt = options.repairPrompt ?? [
     '请修复上一条结构化 JSON 回复。只输出完整合法 JSON，不要 Markdown 或解释。',
@@ -83,20 +88,23 @@ export async function recoverStructuredResponse<T extends { content: string }>(
     checkAbort(options.signal);
     if (error instanceof Error && error.name === 'AbortError') throw error;
     if (initialParsed && allowPartial && initialUsable) {
-      return resultWithRecovery(first, { status: 'partial', rawContent: first.content, diagnostics: [...diagnostics, error instanceof Error ? error.message : '修复请求失败'] });
+      return resultWithRecovery(first, { status: 'partial', rawContent: first.content, diagnostics: [...diagnostics, error instanceof Error ? error.message : '修复请求失败'], value: initial.value });
     }
+    if (initialValidationError) throw error;
     throw new AiJsonParseError(first.content, [...diagnostics, error instanceof Error ? error.message : '修复请求失败']);
   }
   checkAbort(options.signal);
   const repairInspection = inspectAiJson(repaired.content);
-  if (isUsable(repairInspection.value, options.validate) && (allowPartial || repairInspection.status !== 'partial')) {
+  let repairValidationError: unknown;
+  if (isUsable(repairInspection.value, options.validate, error => { repairValidationError = error; }) && (allowPartial || repairInspection.status !== 'partial')) {
     return resultWithRecovery({ ...withCombinedUsage(first, repaired), content: JSON.stringify(repairInspection.value) }, {
-      status: repairInspection.status === 'partial' ? 'partial' : 'repaired', rawContent: first.content, diagnostics: [...diagnostics, ...repairInspection.diagnostics],
+      status: repairInspection.status === 'partial' ? 'partial' : 'repaired', rawContent: first.content, diagnostics: [...diagnostics, ...repairInspection.diagnostics], value: repairInspection.value,
     });
   }
   if (initialParsed && allowPartial && initialUsable) {
-    return resultWithRecovery(first, { status: 'partial', rawContent: first.content, diagnostics: [...diagnostics, ...repairInspection.diagnostics] });
+    return resultWithRecovery(first, { status: 'partial', rawContent: first.content, diagnostics: [...diagnostics, ...repairInspection.diagnostics], value: initial.value });
   }
+  if (repairValidationError) throw repairValidationError;
   throw new AiJsonParseError(first.content, [...diagnostics, ...repairInspection.diagnostics], repaired.content);
 }
 

@@ -134,3 +134,43 @@ describe('chat session backup schema v5', () => {
     expect(() => parseChatSessionExportBundle(raw)).toThrow('存档槽 ID 重复');
   });
 });
+
+describe('worldbook backup keys', () => {
+  it('preserves array-form keys when importing a session backup', () => {
+    const raw = bundle() as any;
+    raw.config.worldbookEntries = [{
+      id: 'entry-array-keys',
+      keys: ['雾港', '老港'],
+      content: '港口设定',
+      enabled: true,
+      createdAt: raw.exportedAt,
+      updatedAt: raw.exportedAt,
+    }];
+
+    const parsed = parseChatSessionExportBundle(raw);
+    expect(parsed.config.worldbookEntries[0]?.keys).toEqual(['雾港', '老港']);
+  });
+
+  it('ignores malformed key arrays without discarding valid entries', () => {
+    const raw = bundle() as any;
+    raw.config.worldbookEntries = [
+      { id: 'malformed', keys: ['雾港', 42], content: '坏条目', enabled: true },
+      { id: 'valid', keys: ['白苇洲'], content: '有效条目', enabled: true },
+    ];
+
+    const parsed = parseChatSessionExportBundle(raw);
+    expect(parsed.config.worldbookEntries.map((entry) => entry.id)).toEqual(['valid']);
+  });
+
+  it('enforces the configured total key length for array-form keys', () => {
+    const raw = bundle() as any;
+    raw.config.worldbookEntries = [{
+      id: 'too-many-keys',
+      keys: ['x'.repeat(100_001), 'y'.repeat(100_000)],
+      content: '过长键',
+      enabled: true,
+    }];
+
+    expect(() => parseChatSessionExportBundle(raw)).toThrow('导入文件世界书条目过长');
+  });
+});

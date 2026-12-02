@@ -1,4 +1,4 @@
-import { getImageModelOptions, IMAGE_MODEL_CATALOG, type ImageModelCatalogEntry } from '@/constants/image-models';
+import { getImageModelOptions, resolveImageModelProtocol, IMAGE_MODEL_CATALOG, type ImageModelCatalogEntry } from '@/constants/image-models';
 import type { ImageProviderConfig } from '@/types/tavern';
 import type { ModelBrandGroup, ModelRoute, ModelRouteEntry } from './model-route-catalog';
 
@@ -13,6 +13,8 @@ const GROUPS = [
 function keyOf(modelId: string) {
   return modelId.trim().replace(/^models\//i, '').toLowerCase();
 }
+
+export { resolveImageModelProtocol };
 
 function groupFor(modelId: string, preset?: ImageModelCatalogEntry) {
   if (preset?.protocol === 'comfyui') return 'open-source';
@@ -68,8 +70,9 @@ export function buildImageModelRouteCatalog(
   const ordered = Object.values(providers).sort((a, b) =>
     (a.id === preferredProviderId ? -1 : b.id === preferredProviderId ? 1 : 0));
   for (const provider of ordered) {
+    const protocol = resolveImageModelProtocol(provider.protocol, provider.modelId, provider.baseUrl);
     if (!provider.baseUrl.trim()) continue;
-    const models = provider.protocol === 'comfyui'
+    const models = protocol === 'comfyui'
       ? IMAGE_MODEL_CATALOG.filter((item) => item.protocol === 'comfyui').map((item) => item.id)
       : provider.modelId.trim() ? [provider.modelId.trim()] : [];
     for (const modelId of models) {

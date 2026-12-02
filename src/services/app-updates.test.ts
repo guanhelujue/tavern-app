@@ -35,12 +35,26 @@ describe('app updates', () => {
   });
 
   it('fetches latest and selects the matching standard APK from the actual API schema', async () => {
-    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify(release()), { status: 200 }));
+    const payload = release();
+    const digest = 'ab'.repeat(32);
+    const assets = payload.assets.map(asset => ({ ...asset, digest: `sha256:${digest}` }));
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ ...payload, assets }), { status: 200 }));
     vi.stubGlobal('fetch', fetchMock);
     const result = await checkForAppUpdate('1.0.0', 'standard');
     expect(fetchMock.mock.calls[0][0]).toBe('https://api.github.com/repos/guanhelujue/tavern-app/releases/latest');
     expect(result.matchingAsset?.name).toBe('guanhelujue-standard.apk');
     expect(result.matchingAsset?.browserDownloadUrl).toContain('/releases/download/v1.10.0/guanhelujue-standard.apk');
+    expect(result.matchingAsset?.sha256).toBe(digest);
+  });
+
+  it.each([undefined, 'sha256:abcd', 'sha512:' + 'a'.repeat(64)])('does not trust an absent or invalid hash (%s)', async digest => {
+    const payload = release('v1.2.5');
+    const assets = payload.assets.map(asset => ({ ...asset, digest }));
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({ ...payload, assets }))));
+    const result = await checkForAppUpdate('1.2.4', 'full');
+    expect(result.status).toBe('update-available');
+    expect(result.matchingAsset?.name).toBe('guanhelujue-full.apk');
+    expect(result.matchingAsset?.sha256).toBeUndefined();
   });
 
   it.each([{ draft: true }, { prerelease: true }, { tag_name: 'latest' }, { html_url: 'https://github.com/guanhelujue/tavern-app-evil/releases/tag/v1.10.0' }])('rejects unsuitable releases: %j', async (patch) => {

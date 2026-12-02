@@ -5,7 +5,6 @@ import { readNovelBlueprint } from '@/features/novel-creation/legacy-novel-adapt
 import { syncForeshadowings } from '@/services/novel-continuation-pipeline';
 import { auditRewriteChapter, reviseRewriteChapter } from '@/services/novel-rewrite-pipeline';
 import { buildChapterInstruction, hasChapterPlanning, normalizeChapterPlanning } from '@/utils/novel-chapter-planning';
-import { buildLegacyVolumeSeeds, mergeLegacyStoryIntoSummary } from '@/utils/novel-outline-seeds';
 import { formatNovelForeshadowingContext, importLegacyForeshadowings } from '@/utils/novel-foreshadowing-workspace';
 import { buildNovelCharacterContext } from '@/utils/novel-narrative-context';
 import type { Novel, NovelForeshadowing } from '@/types/tavern';
@@ -29,23 +28,17 @@ function novel(overrides: Record<string, unknown> = {}) {
 }
 
 describe('novel planning workspace contracts', () => {
-  it('deduplicates legacy volume seeds and keeps existing volumes', () => {
-    const existing = { id: 'v-existing', title: '第一卷', summary: '追查档案', chapters: [] };
-    const duplicateBlueprint = { ...blueprint, longForm: { ...blueprint.longForm, arcs: ['追查档案', '进入深海', '进入深海'] } };
-    const seeds = buildLegacyVolumeSeeds({ summary: '', volumes: [existing], updatedAt: '2026-01-01' }, duplicateBlueprint, 'novel-1');
-    expect(seeds).toHaveLength(1);
-    expect(seeds[0].summary).toBe('进入深海');
-    expect(seeds[0].title).toBe('阶段 2');
-    const editedImported = { ...seeds[0], summary: '人工修改后的阶段', chapters: [] };
-    const repeated = buildLegacyVolumeSeeds({ summary: '', volumes: [existing, editedImported], updatedAt: '2026-01-01' }, duplicateBlueprint, 'novel-1');
-    expect(repeated).toHaveLength(0);
-  });
-
-  it('merges old story material without replacing a current summary', () => {
-    const merged = mergeLegacyStoryIntoSummary('当前主线：调查潮汐', blueprint);
-    expect(merged).toContain('当前主线：调查潮汐');
-    expect(merged).toContain('故事前提');
-    expect(mergeLegacyStoryIntoSummary(merged, blueprint)).toBe(merged);
+  it('injects approved character card facts even before runtime analysis exists', () => {
+    const context = buildNovelCharacterContext(novel({
+      cast: [{
+        id: 'hero', name: '邱楚逸', aliases: [], profession: '信息安全专业学生', age: '20', gender: '男',
+        height: '', weight: '', appearance: '', personality: '', speechStyle: '', background: '',
+        dossierV2: { version: 2, public: { birthDate: '', residence: '春华院5号楼317室', bodyFat: '', measurements: '', shoeSize: '', bodyStats: '', clothingStyle: '', personalityAndLife: '' }, private: { variant: 'male', portraitUri: '', sexualResponse: '', intimacyProfile: '', penis: '', testiclesAndPubicHair: '', anus: '', intimateBody: '' } },
+      }],
+      novelStoryAnalysis: undefined,
+    }), '邱楚逸 同寝室友');
+    expect(context).toContain('职业：信息安全专业学生');
+    expect(context).toContain('居住地：春华院5号楼317室');
   });
 
   it('imports legacy threads once and preserves the old blueprint', () => {
@@ -66,6 +59,10 @@ describe('novel planning workspace contracts', () => {
     expect(context).toContain('待埋设');
     expect(context).toContain('已回收（第5章）');
     expect(context).toContain('已放弃（不要重新引入）');
+    expect(formatNovelForeshadowingContext(novel({ foreshadowings: [
+      { id: 'future', keyword: '未来回收', description: '尚未发生', status: 'fulfilled', plantedChapterIndex: 1, fulfilledChapterIndex: 5, createdAt: '2026-01-01', note: '' },
+      { id: 'due', keyword: '未来节点', description: '尚未到期', status: 'open', plantedChapterIndex: 1, dueAfterChapterIndex: 5, createdAt: '2026-01-01', note: '' },
+    ] }), 3)).not.toMatch(/未来回收|未来节点/);
   });
 
   it('does not let locked or resolved hooks get rewritten by audit sync', () => {
@@ -84,13 +81,14 @@ describe('novel planning workspace contracts', () => {
     expect(serialized.content).toBeUndefined();
   });
 
-  it('normalizes optional planning and compiles it after the raw prompt', () => {
+  it('preserves legacy planning metadata without injecting conflicting instructions', () => {
     const planning = normalizeChapterPlanning({ conflict: '门禁冲突', keyEvents: 123 });
     expect(planning).toEqual({ conflict: '门禁冲突', keyEvents: '', participants: '', scene: '' });
     expect(hasChapterPlanning(planning)).toBe(true);
     const instruction = buildChapterInstruction('继续调查', planning);
     expect(instruction).toContain('继续调查');
-    expect(instruction).toContain('本章冲突：门禁冲突');
+    expect(instruction).toBe('继续调查');
+    expect(instruction).not.toContain('门禁冲突');
     expect(instruction).not.toContain('undefined');
   });
 
@@ -107,7 +105,123 @@ describe('novel planning workspace contracts', () => {
     expect(context).toContain('待埋设');
   });
 
-  it('passes chapter planning into audit and revision prompts while retaining the raw body', async () => {
+  it('keeps future planted hooks and the opening brief out of later turns', () => {
+    const longEra = '核心世界背景'.repeat(500);
+    const source = novel({
+      worldEra: longEra,
+      initialStoryState: '开篇状态标记',
+      projectBrief: { firstChapterGoal: '开篇目标标记' },
+      foreshadowings: [
+        { id: 'now', keyword: '当前线索', description: '当前可用', status: 'open', plantedChapterIndex: 1, createdAt: '', note: '' },
+        { id: 'future', keyword: '未来线索标记', description: '未来才埋设', status: 'open', plantedChapterIndex: 8, createdAt: '', note: '' },
+      ],
+    });
+    const first = buildNovelCharacterContext(source, '第1章', '');
+    const later = buildNovelCharacterContext(source, '第1章', '本章已有正文', undefined, { continuation: true });
+    expect(first).toContain('开篇目标标记');
+    expect(first).not.toContain('未来线索标记');
+    expect(first).toContain('核心世界背景');
+    expect(later).not.toContain('开篇目标标记');
+    expect(later).not.toContain('开篇状态标记');
+    expect(later).not.toContain('核心世界背景');
+  });
+
+  it('uses only the requested chapter outline and strips prior context on continuation', () => {
+    const source = novel({
+      outline: {
+        summary: '全书方向', updatedAt: '', volumes: [{ id: 'v1', title: '第一卷', summary: '后续卷方向：不要提前泄露', chapters: [
+          { index: 3, title: '目标章', goal: '目标章目标', characterChange: '目标章变化' },
+          { index: 4, title: '后续章', goal: '后续章秘密' },
+        ] }],
+      },
+      worldEra: '不应在同章续写注入', gameRules: '硬规则',
+      sceneState: { summary: '上一轮场景摘要', participantIds: [] },
+    });
+    const context = buildNovelCharacterContext(source, '第4章 用户要求写第3章', '已有正文', undefined, { continuation: true, chapterIndex: 3 });
+    expect(context).toContain('目标章目标');
+    expect(context).not.toContain('后续章秘密');
+    expect(context).not.toContain('后续卷方向');
+    expect(context).not.toContain('不应在同章续写注入');
+    expect(context).not.toContain('上一轮场景摘要');
+  });
+
+  it('keeps hard rules and chapter guidance while continuation retrieval stays query-scoped', () => {
+    const source = novel({
+      gameRules: '硬规则：不得写系统升级',
+      cast: [
+        { id: 'a', name: '甲', aliases: ['阿甲'], isProtagonist: true },
+        { id: 'b', name: '乙', aliases: ['阿乙'], contextMode: 'resident', isProtagonist: false },
+      ],
+      characterDossiers: [],
+      loreEntries: [
+        { id: 'lore-hit', type: 'lore', name: '潮汐钟', aliases: ['钟声'], content: '潮汐钟只在雨夜响起。', enabled: true, updatedAt: '' },
+        { id: 'lore-disabled', type: 'lore', name: '禁用设定', aliases: ['禁用'], content: '不应注入。', enabled: false, updatedAt: '' },
+        { id: 'lore-stale', type: 'lore', name: '过期设定', aliases: ['过期'], content: '不应注入。', enabled: true, stale: true, updatedAt: '' },
+      ],
+      novelStoryAnalysis: {
+        stateVersion: 1, updatedAt: '', sourceFingerprint: '', chapterSummaries: [],
+        characters: [
+          { id: 'a', name: '甲', aliases: ['阿甲'], role: '主角' },
+          { id: 'b', name: '乙', aliases: ['阿乙'], role: '配角' },
+        ],
+        characterStates: [
+          { characterId: 'a', atChapter: 2, currentState: '甲的当前状态', goal: '', motive: '', speakingStyle: '', knows: [], unknown: [], stale: false },
+          { characterId: 'b', atChapter: 2, currentState: '乙的当前状态', goal: '', motive: '', speakingStyle: '', knows: [], unknown: [], stale: false },
+        ],
+        relationships: [], worldFacts: [], hooks: [], styleProfile: { pointOfView: '', sentenceLength: '', dialogueRatio: '', pacing: '', languageFeatures: '' },
+      },
+      outline: {
+        summary: '全书方向', updatedAt: '', volumes: [{ id: 'v1', title: '第一卷', summary: '', chapters: [
+          { index: 3, title: '目标章', goal: '本章指导' },
+        ] }],
+      },
+      sceneState: { summary: '不要重复整场景', participantIds: ['b'] },
+    });
+    const context = buildNovelCharacterContext(source, '第3章', '前文原文，不应重复', undefined, {
+      continuation: true, continuationQuery: '阿甲敲响钟声', chapterIndex: 3,
+    });
+    expect(context).toContain('硬规则：不得写系统升级');
+    expect(context).toContain('本章指导');
+    expect(context).toContain('甲的当前状态');
+    expect(context).toContain('潮汐钟只在雨夜响起');
+    expect(context).not.toContain('乙的当前状态');
+    expect(context).not.toContain('不要重复整场景');
+    expect(context).not.toContain('前文原文');
+    expect(context).not.toContain('禁用设定');
+    expect(context).not.toContain('过期设定');
+    const fromDraft = buildNovelCharacterContext(source, '第3章', '乙听见了钟声。', undefined, { continuation: true, chapterIndex: 3 });
+    expect(fromDraft).toContain('潮汐钟只在雨夜响起');
+    expect(fromDraft).not.toContain('乙的当前状态');
+    expect(fromDraft).not.toContain('乙听见了钟声。');
+  });
+
+  it('filters future character states and relationships by the target chapter', () => {
+    const source = novel({
+      cast: [
+        { id: 'a', name: '甲', aliases: [], isProtagonist: true },
+        { id: 'b', name: '乙', aliases: [], isProtagonist: false },
+      ],
+      novelStoryAnalysis: {
+        stateVersion: 1, updatedAt: '', sourceFingerprint: '', chapterSummaries: [],
+        characters: [{ id: 'a', name: '甲', aliases: [], role: '主角' }, { id: 'b', name: '乙', aliases: [], role: '配角' }],
+        characterStates: [
+          { characterId: 'a', atChapter: 2, currentState: '当前状态', goal: '', motive: '', speakingStyle: '', knows: [], unknown: [], stale: false },
+          { characterId: 'a', atChapter: 8, currentState: '未来状态', goal: '', motive: '', speakingStyle: '', knows: [], unknown: [], stale: false },
+        ],
+        relationships: [
+          { id: 'r1', fromCharacter: '甲', toCharacter: '乙', relation: '当前关系', description: '', atChapter: 2 },
+          { id: 'r2', fromCharacter: '甲', toCharacter: '乙', relation: '未来关系', description: '', atChapter: 8 },
+        ], worldFacts: [], hooks: [], styleProfile: { pointOfView: '', sentenceLength: '', dialogueRatio: '', pacing: '', languageFeatures: '' },
+      },
+    });
+    const context = buildNovelCharacterContext(source, '第3章 甲与乙', '', undefined, { chapterIndex: 3 });
+    expect(context).toContain('当前状态');
+    expect(context).not.toContain('未来状态');
+    expect(context).toContain('当前关系');
+    expect(context).not.toContain('未来关系');
+  });
+
+  it('uses the single author instruction in audit and revision without legacy planning conflicts', async () => {
     const calls: string[] = [];
     const completion = async (messages: { content: string }[]) => {
       calls.push(messages.map((message) => message.content).join('\n'));
@@ -117,8 +231,10 @@ describe('novel planning workspace contracts', () => {
     await auditRewriteChapter({ novelName: '雾港', chapter, analysis: null, plan: null, forecast: null, recentChapters: [], userGuide: { endingPreference: '', targetLength: '', mustKeep: '', mustAvoid: '' }, completion: completion as never });
     await reviseRewriteChapter({ novelName: '雾港', chapter, audit: { issues: [{ id: 'i', severity: 'warning', category: 'plot', description: '需要调整', evidence: '证据', suggestion: '调整', repairScope: 'local' }], score: 80, passed: false } as never, completion: (async (messages: { content: string }[]) => { calls.push(messages.map((message) => message.content).join('\n')); return { content: '修订正文', promptTokens: 1, completionTokens: 1 }; }) as never });
     expect(calls).toHaveLength(2);
-    expect(calls[0]).toContain('本章冲突：门禁冲突');
-    expect(calls[1]).toContain('关键事件：发现钥匙');
+    expect(calls[0]).toContain('调查旧港');
+    expect(calls[0]).not.toContain('门禁冲突');
+    expect(calls[1]).toContain('调查旧港');
+    expect(calls[1]).not.toContain('发现钥匙');
     expect(calls[1]).toContain('原章节正文');
   });
 });

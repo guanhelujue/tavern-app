@@ -1,4 +1,5 @@
 import type { NovelOutline } from '@/types/tavern';
+import { getChapterPlans } from '@/utils/novel-outline-structure';
 
 export type NovelAuditBoundaries = {
   scene: boolean;
@@ -21,6 +22,24 @@ export function resolveNovelAuditBoundaries(
   const plannedChapters = volumes.flatMap((volume) =>
     volume.chapters.map((chapter) => ({ chapter, volume })),
   );
+  const rootChapters = getChapterPlans(outline ?? undefined);
+  const rootMatch = rootChapters.find((chapter) => chapter.index === chapterIndex);
+  if (rootMatch) {
+    const hasSceneMetadata = rootChapters.some((chapter) => typeof chapter.sceneEnd === 'boolean');
+    const scene = rootMatch.sceneEnd === true || (!hasSceneMetadata && chapterIndex % 5 === 0);
+    const previousSceneEnd = rootChapters
+      .filter((chapter) => chapter.index < chapterIndex && chapter.sceneEnd === true)
+      .at(-1);
+    return {
+      scene,
+      volume: false,
+      reasons: scene ? [rootMatch.sceneEnd === true ? 'outline-scene-end' : 'legacy-scene-cadence'] : [],
+      source: hasSceneMetadata || rootMatch.sceneEnd === true ? 'outline' : 'legacy-fallback',
+      sceneFromChapter: scene
+        ? (hasSceneMetadata ? (previousSceneEnd?.index ?? rootChapters[0]?.index ?? chapterIndex) + (previousSceneEnd ? 1 : 0) : Math.max(1, chapterIndex - 4))
+        : undefined,
+    };
+  }
   const match = plannedChapters.find(({ chapter }) => chapter.index === chapterIndex);
   const hasSceneMetadata = plannedChapters.some(
     ({ chapter }) => typeof chapter.sceneEnd === 'boolean',
